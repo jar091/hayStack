@@ -65,10 +65,16 @@ namespace hs {
 				content.push_back({ arg, defaultRadius });
 			}
 			else if (arg == "--no-bg") {
-				useBackground = false;
+				bgColor = vec4f(0.f);
 			}
 			else if (arg == "-bg") {
-				useBackground = true;
+				bgColor = vec4f(NAN);
+			}
+			else if (arg == "--bg-color") {
+				bgColor.x = nextFloat();
+				bgColor.y = nextFloat();
+				bgColor.z = nextFloat();
+				bgColor.w = nextFloat();
 			}
 			else if (arg == "-dp" || arg == "--data-parallel") {
 				dpMode = DPMODE_DATA_PARALLEL;

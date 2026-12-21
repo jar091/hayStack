@@ -52,7 +52,8 @@ namespace hs {
 		int cmID = 0;
 
 		bool mergeUnstructuredMeshes = false;
-		bool useBackground = true;
+		/*! background color; NAN = the default gradient */
+		vec4f bgColor = { NAN, NAN, NAN, NAN };
 		float ambientRadiance = .6f;
 		std::string xfFileName = "";
 		std::string outFileName = "hayStack.png";

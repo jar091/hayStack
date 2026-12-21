@@ -124,6 +124,7 @@ namespace hs {
       std::pair<anari::Material,std::string>create(mini::MetallicPaint::SP metallicPaint);
       std::pair<anari::Material,std::string>create(mini::DisneyMaterial::SP disney);
       std::pair<anari::Material,std::string>create(mini::Material::SP miniMat);
+      std::pair<anari::Material,std::string>create(mini::ANARIMaterial::SP disney);
       
       /*! a volume with data that the device has already; null if it has not */
       anari::Volume createOfKnownField(const std::shared_ptr<void> &data);

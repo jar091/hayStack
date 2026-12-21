@@ -18,7 +18,7 @@ cmake_policy(SET CMP0048 NEW)
 
 cmake_minimum_required(VERSION 3.16)
 project(HayStack VERSION 0.1.0 LANGUAGES C CXX)
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CMAKE_CUDA_USE_STATIC_CUDA_RUNTIME ON)
@@ -61,6 +61,11 @@ if(WITH_CLIENT_GPUJPEG)
   set(GPUJPEG_LIBRARIES "" CACHE FILEPATH "")
 endif()
 
+if (WIN32)
+  # the OPAQUE macro of wingdi.h breaks an enum in miniScene/Scene.h
+  add_compile_definitions(NOGDI NOMINMAX)
+endif()
+
 # ------------------------------------------------------------------
 # owl - do this first so miniScene can pick it up
 # ------------------------------------------------------------------
@@ -72,9 +77,9 @@ if (NOT (TARGET tinyAMR))
   add_subdirectory(submodules/tinyAMR      EXCLUDE_FROM_ALL)
 endif()
 
-if (HS_HAVE_CUDA)
-  add_subdirectory(../barney/submodules/owl builddir_owl   EXCLUDE_FROM_ALL)
-endif()
+#if (HS_HAVE_CUDA)
+#  add_subdirectory(../barney/submodules/owl builddir_owl   EXCLUDE_FROM_ALL)
+#endif()
 
 if (NOT (TARGET umesh))
   add_subdirectory(submodules/umesh        EXCLUDE_FROM_ALL)
@@ -88,6 +93,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 
 add_subdirectory(hayStack)
+add_subdirectory(3rdParty/tsd_tinyexr      EXCLUDE_FROM_ALL)
 add_subdirectory(viewer)
 add_subdirectory(tools)
 

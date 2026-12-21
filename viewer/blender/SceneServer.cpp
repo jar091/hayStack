@@ -168,7 +168,7 @@ namespace hs {
 		std::stringstream key;
 		key.precision(9);
 		key << cl.numDataGroups(world.size) << " " << cl.dpr << " " << cl.cmID << " "
-			<< cl.mergeUnstructuredMeshes << " " << cl.useBackground << " " << cl.ambientRadiance << " " << cl.spp;
+			<< cl.mergeUnstructuredMeshes << " " << cl.bgColor << " " << cl.ambientRadiance << " " << cl.spp;
 		key << "\nenv " << cl.envMapFileName;
 		if (!cl.envMapFileName.empty())
 			key << stampOf(cl.envMapFileName);
@@ -354,9 +354,9 @@ namespace hs {
 		agree(errorOf([&]() {
 			made.reset(cl.hanari
 				? HayMaker::createAnariImplementation(world, workers, cl.spp, cl.ambientRadiance,
-					cl.useBackground, model, gpuIDs, cl.verbose)
+					cl.bgColor, model, gpuIDs, cl.verbose)
 				: HayMaker::createBarneyImplementation(world, workers, cl.spp, cl.ambientRadiance,
-					cl.useBackground, model, gpuIDs, cl.verbose));
+					cl.bgColor, model, gpuIDs, cl.verbose));
 		}));
 		if (world.rank == 0)
 			std::cout << MINI_TERMINAL_CYAN << "#hs: building barney data groups" << MINI_TERMINAL_DEFAULT << std::endl;
