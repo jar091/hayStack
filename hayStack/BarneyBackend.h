@@ -141,6 +141,7 @@ namespace hs {
 
       BNVolume create(const TAMRVolume::SP &v);
       BNVolume create(const StructuredVolume::SP &v);
+      BNVolume create(const NanoVDBVolume::SP &v);
       BNVolume create(const std::pair<umesh::UMesh::SP,box3f> &v);
       // BNVolume create(const UMeshVolume::SP &v);
       

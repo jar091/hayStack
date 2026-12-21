@@ -1,5 +1,5 @@
 // #####################################################################################################################
-// # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
+// # Copyright(C) 2011-2026 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
 // #
 // # This program is free software : you can redistribute it and/or modify
 // # it under the terms of the GNU General Public License as published by
@@ -24,17 +24,35 @@
 #include <string.h>
 #include <sys/types.h>
 
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include "hdr_block_codec.h"
+#endif
+
+#ifdef WITH_CLIENT_GPUJPEG
+#  include <libgpujpeg/gpujpeg_common.h>
+#  include <libgpujpeg/gpujpeg_decoder.h>
+#  include <libgpujpeg/gpujpeg_encoder.h>
+#endif
+
+#ifdef WITH_CLIENT_LHC
+#  include <cuda_runtime.h>
+#  include "half_codec.h"
+#  include "display_transform.h"
+#endif
 
 // #include <omp.h>
 #define DEBUG_PRINT(size) //printf("%s: %lld\n", __FUNCTION__, size);
 
 #ifdef _WIN32
 #	define CHECK_CONN_ERROR { \
-	if(g_connection_error != 0) \
+	if(g_connection_error != 0) { \
 		printf("ConnError(%s): %s:%d %d\n", __FUNCTION__, __FILE__, __LINE__, g_connection_error); \
 		int wsaError = WSAGetLastError(); \
-		printf("send() failed with error: %d (WSAECONNRESET=%d, WSAENOTCONN=%d, WSAECONNABORTED=%d)\n", \
+		printf("socket error: %d (WSAECONNRESET=%d, WSAENOTCONN=%d, WSAECONNABORTED=%d)\n", \
 			wsaError, WSAECONNRESET, WSAENOTCONN, WSAECONNABORTED); \
+	} \
 	}
 #else
 #	define CHECK_CONN_ERROR { \
@@ -47,8 +65,14 @@
 #  define TCP_WIN_SIZE_SEND (32L * 1024L * 1024L)
 #  define TCP_WIN_SIZE_RECV (32L * 1024L * 1024L)
 
-#  define TCP_BLK_SIZE (1L * 1024L * 1024L * 1024L
+#  define TCP_BLK_SIZE (1L * 1024L * 1024L * 1024L)
 #  define TCP_MAX_SIZE (128L * 1024L * 1024L)
+
+// Upper bound for a frame payload announced by the peer (frame header / compressed frame size).
+// Sizes received over the network are never trusted: a larger value is treated as a protocol
+// error instead of being used for an allocation or a receive into a fixed size buffer.
+// 4 GiB is far above any viewport frame (16k x 16k half4 = 2 GiB).
+#  define RENDERENGINE_MAX_PAYLOAD_SIZE ((size_t)4 * 1024 * 1024 * 1024)
 
 
 #ifdef _WIN32
@@ -253,6 +277,9 @@ bool TcpConnection::server_create(int port,
 		memset(&client_sock, 0, sizeof(client_sock));
 		server_sock.sin_family = AF_INET;
 		server_sock.sin_port = htons(port);
+		// listens on all interfaces: the client usually reaches the render node through an SSH
+		// tunnel that ends on another host (login node), so loopback only would not work there.
+		// The protocol has no authentication - keep the port closed to untrusted networks.
 		server_sock.sin_addr.s_addr = INADDR_ANY;
 
 		int err_bind = bind(server_id, (sockaddr*)&server_sock, sizeof(server_sock));
@@ -460,6 +487,8 @@ void TcpConnection::client_close()
 
 	g_connection_error = 0;
 	g_port_offset = -1;
+
+	reset_stream();
 }
 
 void TcpConnection::server_close()
@@ -478,6 +507,8 @@ void TcpConnection::server_close()
 
 	g_connection_error = 0;
 	g_port_offset = -1;
+
+	reset_stream();
 
 	//close_wsa();
 }
@@ -580,6 +611,9 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 
 	if (g_client_id_data[g_port_offset] == -1) {
 		init_wsa();
+
+		// new connection -> the peer starts without any codec history
+		reset_stream();
 
 		//#  if (!defined(WITH_SOCKET_ONLY_DATA) && !defined(BLENDER_CLIENT) && \
 		//       !defined(WITH_CLIENT_MPI_VRCLIENT)) || \
@@ -817,6 +851,20 @@ void TcpConnection::recv_data_data(char* data, size_t size, char ack_enabled)
 		return;
 
 	size_t sended_size = 0;
+
+	// bytes given back by unread() come first
+	if (g_unread_pos < g_unread.size()) {
+		size_t n = g_unread.size() - g_unread_pos;
+		if (n > size)
+			n = size;
+		memcpy(data, g_unread.data() + g_unread_pos, n);
+		g_unread_pos += n;
+		if (g_unread_pos >= g_unread.size()) {
+			g_unread.clear();
+			g_unread_pos = 0;
+		}
+		sended_size = n;
+	}
 
 	while (sended_size != size) {
 		size_t size_to_send = size - sended_size;
@@ -1125,7 +1173,7 @@ void TcpConnection::yuv_i420_to_rgb_half(
 	}
 }
 
-#ifdef WITH_CLIENT_GPUJPEG
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC) || defined(WITH_CLIENT_LHC)
 
 //#define gpujpeg_decoder_output_set_custom_cuda
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1160,13 +1208,17 @@ bool is_device_ptr(const void* ptr) {
 	return attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
 #endif
 }
+#endif
+
+#ifdef WITH_CLIENT_GPUJPEG
 
 int TcpConnection::gpujpeg_encode(int width,
 	int height,
 	int format,
 	uint8_t* input_image,
 	uint8_t* image_compressed,
-	size_t& image_compressed_size)
+	size_t& image_compressed_size,
+	int quality)
 {
 	// set default encode parametrs, after calling, parameters can be tuned (eg. quality)
 	struct gpujpeg_parameters param;
@@ -1178,8 +1230,9 @@ int TcpConnection::gpujpeg_encode(int width,
 		if (compressed_quality_env != NULL) {
 			g_compressed_quality = atoi(compressed_quality_env);
 		}
-		param.quality = g_compressed_quality;
 	}
+	// note: param is re-initialized on every call, so the quality has to be set every time
+	param.quality = (quality > 0 && quality <= 100) ? quality : g_compressed_quality;
 
 	const char* gpujpeg_verbose_env = getenv("GPUJPEG_VERBOSE");
 	if (gpujpeg_verbose_env != NULL) {
@@ -1225,7 +1278,7 @@ int TcpConnection::gpujpeg_encode(int width,
 	}
 
 	// compress the image
-	if (gpujpeg_encoder_encode(g_encoder,
+	if (gpujpeg_encoder_encode((gpujpeg_encoder*)g_encoder,
 		&param,
 		&param_image,
 		&encoder_input,
@@ -1253,13 +1306,13 @@ int TcpConnection::gpujpeg_decode(int width,
 
 	//gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_444_U8_P012Z);
 	if (format == 8) { //U8 - RGB
-		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U8_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
+		gpujpeg_decoder_set_output_format((gpujpeg_decoder *)g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U8_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
 	}
 	else if (format == 16) { //U16 - RGB
-		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U16_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
+		gpujpeg_decoder_set_output_format((gpujpeg_decoder *)g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U16_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
 	}
 	else if (format == 32) { //FLOAT - RGB
-		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_F32_P0123); //GPUJPEG_444_U8_P012Z
+		gpujpeg_decoder_set_output_format((gpujpeg_decoder *)g_decoder, GPUJPEG_RGB, GPUJPEG_4444_F32_P0123); //GPUJPEG_444_U8_P012Z
 	}
 	else {
 		printf("gpujpeg_decode: unsupported format [8,16,32] %d\n", format);
@@ -1293,13 +1346,219 @@ int TcpConnection::gpujpeg_decode(int width,
 	uint8_t* image_decompressed = NULL;
 	int image_decompressed_size = 0;
 	if (gpujpeg_decoder_decode(
-		g_decoder, image_compressed, image_compressed_size, &decoder_output) != 0) {
+		(gpujpeg_decoder*)g_decoder, image_compressed, image_compressed_size, &decoder_output) != 0) {
 		return 1;
 	}
 
 	return 0;
 }
 #endif
+
+#ifdef WITH_CLIENT_HDR_BLOCK_CODEC
+int TcpConnection::hdr_codec_encode(int width,
+	int height,
+	int format,
+	uint8_t* input_image,
+	size_t& image_compressed_size)
+{
+	// TODO
+	format = HDR_BLOCK_CODEC_FORMAT;
+
+	// Map format parameter to HDR codec profile:
+	// format == 4  -> 4 bpp (preview quality)
+	// format == 8  -> 8 bpp (standard quality)
+	// format == 16 -> 16 bpp (high quality)
+	HDRCodecProfile profile;
+	
+	if (format == 4) {
+		profile = HDRCodecProfile::HDR_4BPP_PREVIEW;
+	}
+	else if (format == 8) {
+		profile = HDRCodecProfile::HDR_8BPP_ENDPOINTS;
+	}
+	else if (format == 16) {
+		profile = HDRCodecProfile::HDR_16BPP_QUALITY;
+	}
+	else {
+		printf("hdr_codec_encode: unsupported format [4,8,16] %d\n", format);
+		return 1;
+	}
+	
+	// Calculate required buffer size
+	image_compressed_size = compressed_size_bytes(width, height, profile);
+	
+	// Allocate compressed buffer if needed
+	if (g_hdr_compressed_buffer == NULL || g_hdr_compressed_buffer_size < image_compressed_size) {
+		if (g_hdr_compressed_buffer != NULL) {
+			cudaFree(g_hdr_compressed_buffer);
+		}
+		cudaError_t err = cudaMalloc(&g_hdr_compressed_buffer, image_compressed_size);
+		if (err != cudaSuccess) {
+			printf("hdr_codec_encode: cudaMalloc failed: %s\n", cudaGetErrorString(err));
+			return 1;
+		}
+		g_hdr_compressed_buffer_size = image_compressed_size;
+	}
+	
+	// Check if input_image is a device pointer
+	uint8_t* d_input_image = input_image;
+	bool need_copy_input = false;
+	
+	if (!is_device_ptr(input_image)) {
+		// Input is on host, need to allocate device buffer and copy
+		size_t image_size = width * height * 8; // sizeof(Half4);
+		
+		if (g_hdr_image_buffer == NULL || g_hdr_image_buffer_size < image_size) {
+			if (g_hdr_image_buffer != NULL) {
+				cudaFree(g_hdr_image_buffer);
+			}
+			cudaError_t err = cudaMalloc(&g_hdr_image_buffer, image_size);
+			if (err != cudaSuccess) {
+				printf("hdr_codec_encode: cudaMalloc for image buffer failed: %s\n", cudaGetErrorString(err));
+				return 1;
+			}
+			g_hdr_image_buffer_size = image_size;
+		}
+		
+		// Copy from host to device
+		cudaError_t err = cudaMemcpy(g_hdr_image_buffer, input_image, image_size, cudaMemcpyHostToDevice);
+		if (err != cudaSuccess) {
+			printf("hdr_codec_encode: cudaMemcpy to device failed: %s\n", cudaGetErrorString(err));
+			return 1;
+		}
+		
+		d_input_image = (uint8_t*)g_hdr_image_buffer;
+		need_copy_input = true;
+	}
+	
+	// Compress the frame
+	compress_frame_cuda(
+		reinterpret_cast<const Half4*>(d_input_image),
+		g_hdr_compressed_buffer,
+		width,
+		height,
+		profile
+	);
+	
+	// Check for CUDA errors
+	cudaError_t err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		printf("hdr_codec_encode: compress_frame_cuda failed: %s\n", cudaGetErrorString(err));
+		return 1;
+	}
+	
+	return 0;
+}
+
+int TcpConnection::hdr_codec_decode(int width,
+	int height,
+	int format,
+	uint8_t* output_image,
+	uint8_t* compressed_data,
+	size_t compressed_size)
+{
+	// TODO
+	format = HDR_BLOCK_CODEC_FORMAT;
+
+	// Map format parameter to HDR codec profile
+	HDRCodecProfile profile;
+	
+	if (format == 4) {
+		profile = HDRCodecProfile::HDR_4BPP_PREVIEW;
+	}
+	else if (format == 8) {
+		profile = HDRCodecProfile::HDR_8BPP_ENDPOINTS;
+	}
+	else if (format == 16) {
+		profile = HDRCodecProfile::HDR_16BPP_QUALITY;
+	}
+	else {
+		printf("hdr_codec_decode: unsupported format [4,8,16] %d\n", format);
+		return 1;
+	}
+
+	// the decoder reads a fixed number of blocks for width x height - a shorter (corrupted or
+	// mismatched) frame would make it read past the end of the device buffer
+	if (compressed_size < compressed_size_bytes(width, height, profile)) {
+		printf("hdr_codec_decode: frame too small (%zu < %zu bytes), skipping\n",
+			compressed_size, compressed_size_bytes(width, height, profile));
+		return 1;
+	}
+
+	// Allocate compressed buffer if needed
+	if (g_hdr_compressed_buffer == NULL || g_hdr_compressed_buffer_size < compressed_size) {
+		if (g_hdr_compressed_buffer != NULL) {
+			cudaFree(g_hdr_compressed_buffer);
+		}
+		cudaError_t err = cudaMalloc(&g_hdr_compressed_buffer, compressed_size);
+		if (err != cudaSuccess) {
+			printf("hdr_codec_decode: cudaMalloc failed: %s\n", cudaGetErrorString(err));
+			return 1;
+		}
+		g_hdr_compressed_buffer_size = compressed_size;
+	}
+
+	// Copy compressed data from host to device
+	cudaError_t err = cudaMemcpy(g_hdr_compressed_buffer, compressed_data, compressed_size, cudaMemcpyHostToDevice);
+	if (err != cudaSuccess) {
+		printf("recv_gpujpeg: cudaMemcpy failed: %s\n", cudaGetErrorString(err));
+		return 1;
+	}
+	
+	// Check if output_image is a device pointer
+	uint8_t* d_temp_output = output_image;
+	bool need_copy_output = false;
+	
+	if (!is_device_ptr(output_image)) {
+		// Output is on host, need to allocate device buffer
+		size_t image_size = width * height * 8;// sizeof(Half4);
+		
+		if (g_hdr_image_buffer == NULL || g_hdr_image_buffer_size < image_size) {
+			if (g_hdr_image_buffer != NULL) {
+				cudaFree(g_hdr_image_buffer);
+			}
+			cudaError_t err = cudaMalloc(&g_hdr_image_buffer, image_size);
+			if (err != cudaSuccess) {
+				printf("hdr_codec_decode: cudaMalloc for image buffer failed: %s\n", cudaGetErrorString(err));
+				return 1;
+			}
+			g_hdr_image_buffer_size = image_size;
+		}
+		
+		d_temp_output = (uint8_t*)g_hdr_image_buffer;
+		need_copy_output = true;
+	}
+	
+	// Decompress the frame
+	decompress_frame_cuda(
+		g_hdr_compressed_buffer,
+		reinterpret_cast<Half4*>(d_temp_output),
+		width,
+		height,
+		profile
+	);
+	
+	// Check for CUDA errors
+	err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		printf("hdr_codec_decode: decompress_frame_cuda failed: %s\n", cudaGetErrorString(err));
+		return 1;
+	}
+	
+	// Copy from device to host if needed
+	if (need_copy_output) {
+		size_t image_size = width * height * 8;// sizeof(Half4);
+		err = cudaMemcpy(output_image, g_hdr_image_buffer, image_size, cudaMemcpyDeviceToHost);
+		if (err != cudaSuccess) {
+			printf("hdr_codec_decode: cudaMemcpy to host failed: %s\n", cudaGetErrorString(err));
+			return 1;
+		}
+	}
+	
+	return 0;
+}
+#endif
+
 void TcpConnection::send_gpujpeg(char* dmem, char* pixels, int width, int height, int format)
 {
 #ifdef WITH_CLIENT_GPUJPEG
@@ -1311,20 +1570,72 @@ void TcpConnection::send_gpujpeg(char* dmem, char* pixels, int width, int height
 	send_data_data((char*)g_image_compressed, frame_size);
 	// double t2 = omp_get_wtime();
 	//printf("send_gpujpeg: %f, %f, fps: %f, %f\n", t1 - t0, t2 - t1, 1.0/(t1 - t0), 1.0/(t2 - t1));
+#elif defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	// HDR block codec path
+	size_t frame_size = 0;
+	hdr_codec_encode(width, height, format, (uint8_t*)dmem, frame_size);
+	
+	// Allocate host buffer for compressed data transfer
+	//void* h_compressed = malloc(frame_size);
+	//if (h_compressed == NULL) {
+	//	printf("send_gpujpeg: malloc failed for %zu bytes\n", frame_size);
+	//	return;
+	//}
+	
+	// Copy compressed data from device to host
+	cudaError_t err = cudaMemcpy(pixels, g_hdr_compressed_buffer, frame_size, cudaMemcpyDeviceToHost);
+	if (err != cudaSuccess) {
+		printf("send_gpujpeg: cudaMemcpy failed: %s\n", cudaGetErrorString(err));
+		//free(h_compressed);
+		return;
+	}
+	
+	// Send compressed data over TCP
+	send_data_data((char*)&frame_size, sizeof(frame_size));
+	send_data_data((char*)pixels, frame_size);
+	
+	//free(h_compressed);
 #endif
 }
 
 void TcpConnection::recv_gpujpeg(char* dmem, char* pixels, int width, int height, int format)
 {
-#ifdef WITH_CLIENT_GPUJPEG
+#if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	// pixels is the client's host frame buffer (width * height * 4 channels): with GPUJPEG the
+	// channel size follows the format (8/16/32 bit), the HDR block codec always uses half floats.
+	// The compressed size comes from the peer: receive into pixels only if it fits, otherwise into
+	// the growable staging buffer, and reject implausible sizes (no overflow of the pixel buffer).
+#  ifdef WITH_CLIENT_GPUJPEG
+	const size_t capacity = (size_t)width * height * 4 * (format / 8);
+#  else
+	const size_t capacity = (size_t)width * height * 8;
+#  endif
 	size_t frame_size = 0;
-	//double t0 = omp_get_wtime();
 	recv_data_data((char*)&frame_size, sizeof(frame_size));
-	recv_data_data((char*)pixels, frame_size);
+	if (is_error())
+		return;
+
+	char* compressed = pixels;
+	if (frame_size > capacity)
+		compressed = (frame_size <= RENDERENGINE_MAX_PAYLOAD_SIZE) ? frame_buffer(frame_size) : NULL;
+	if (compressed == NULL) {
+		printf("recv_gpujpeg: invalid compressed frame size %zu\n", frame_size);
+		g_connection_error = 1;
+		return;
+	}
+#endif
+
+#ifdef WITH_CLIENT_GPUJPEG
+	//double t0 = omp_get_wtime();
+	recv_data_data(compressed, frame_size);
 	//double t1 = omp_get_wtime();
-	gpujpeg_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+	gpujpeg_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)compressed, frame_size);
 	//double t2 = omp_get_wtime();
 	// printf("recv_gpujpeg: %f, %f\n", t1 - t0, t2 - t1);
+#elif defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	// HDR block codec path: receive the compressed blocks over TCP and decode them on the GPU
+	recv_data_data(compressed, frame_size);
+	hdr_codec_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)compressed, frame_size);
 #endif
 }
 
@@ -1332,7 +1643,304 @@ void TcpConnection::recv_decode(char* dmem, char* pixels, int width, int height,
 {
 #ifdef WITH_CLIENT_GPUJPEG
 	gpujpeg_decode(width, height, 0, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+#elif defined(WITH_CLIENT_HDR_BLOCK_CODEC)
+	// HDR codec decode with default format (8 bpp)
+	hdr_codec_decode(width, height, 8, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
 #endif
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////
+// Frame protocol: renderengine_frame_header + payload
+
+char* TcpConnection::frame_buffer(size_t size)
+{
+	if (g_frame_buffer && g_frame_buffer_size >= size)
+		return g_frame_buffer;
+
+	if (g_frame_buffer) {
+#ifdef WITH_CLIENT_LHC
+		if (g_frame_buffer_pinned)
+			cudaFreeHost(g_frame_buffer);
+		else
+#endif
+			free(g_frame_buffer);
+	}
+	g_frame_buffer = NULL;
+	g_frame_buffer_size = 0;
+	g_frame_buffer_pinned = false;
+
+	size_t alloc = size + size / 8 + 4096;
+#ifdef WITH_CLIENT_LHC
+	if (cudaHostAlloc((void**)&g_frame_buffer, alloc, cudaHostAllocDefault) == cudaSuccess) {
+		g_frame_buffer_pinned = true;
+	}
+	else {
+		cudaGetLastError();
+		g_frame_buffer = NULL;
+	}
+#endif
+	if (g_frame_buffer == NULL)
+		g_frame_buffer = (char*)malloc(alloc);
+
+	if (g_frame_buffer)
+		g_frame_buffer_size = alloc;
+	return g_frame_buffer;
+}
+
+void TcpConnection::reset_stream()
+{
+	g_unread.clear();
+	g_unread_pos = 0;
+
+#ifdef WITH_CLIENT_LHC
+	if (g_lhc_encoder)
+		((HalfCodec*)g_lhc_encoder)->reset();
+	if (g_lhc_decoder)
+		((HalfCodec*)g_lhc_decoder)->reset();
+#endif
+}
+
+int TcpConnection::set_display_lut(const float* lut, int size, float log2_min, float log2_max)
+{
+#ifdef WITH_CLIENT_LHC
+	if (g_display_transform == NULL)
+		g_display_transform = new DisplayTransform();
+	return ((DisplayTransform*)g_display_transform)->set_lut(lut, size, log2_min, log2_max);
+#else
+	printf("set_display_lut: not compiled with WITH_CLIENT_LHC (CUDA)\n");
+	return 1;
+#endif
+}
+
+int TcpConnection::send_frame(const renderengine_stream_settings& settings, char* pixels, int width, int height)
+{
+	renderengine_frame_header header;
+	header.codec = settings.codec;
+	header.width = width;
+	header.height = height;
+	header.pixel_bits = 16;
+	header.display_referred = 0;
+
+	const size_t raw_half_bytes = (size_t)width * height * 8;
+	const char* payload = NULL;
+	size_t payload_size = 0;
+
+#ifdef WITH_CLIENT_LHC
+	const bool on_device = is_device_ptr(pixels);
+#else
+	const bool on_device = false;
+#endif
+
+	if (header.codec == RENDERENGINE_CODEC_LHC) {
+#ifdef WITH_CLIENT_LHC
+		if (g_lhc_encoder == NULL)
+			g_lhc_encoder = new HalfCodec();
+		HalfCodec* enc = (HalfCodec*)g_lhc_encoder;
+		if (settings.request_keyframe)
+			enc->reset();
+		const int mbits = settings.quality > 0 ? settings.quality : LHC_MANTISSA_BITS_DEFAULT;
+		const uint8_t* stream = NULL;
+		if (enc->encode(pixels, width, height, mbits, &stream, &payload_size) == 0) {
+			payload = (const char*)stream;
+		}
+		else {
+			printf("send_frame: LHC encode failed, sending raw half\n");
+			enc->reset();
+			header.codec = RENDERENGINE_CODEC_RAW_HALF;
+		}
+#else
+		printf("send_frame: LHC codec not compiled in, sending raw half\n");
+		header.codec = RENDERENGINE_CODEC_RAW_HALF;
+#endif
+	}
+	else if (header.codec == RENDERENGINE_CODEC_JPEG_DISPLAY) {
+#if defined(WITH_CLIENT_LHC) && defined(WITH_CLIENT_GPUJPEG)
+		if (g_display_transform == NULL)
+			g_display_transform = new DisplayTransform();
+		void* d_rgba8 = NULL;
+		size_t jpeg_size = 0;
+		if (((DisplayTransform*)g_display_transform)->apply(pixels, width, height, settings.exposure, settings.gamma, &d_rgba8) == 0 &&
+			gpujpeg_encode(width, height, 8, (uint8_t*)d_rgba8, NULL, jpeg_size, settings.quality) == 0) {
+			payload = (const char*)g_image_compressed;
+			payload_size = jpeg_size;
+			header.pixel_bits = 8;
+			header.display_referred = 1;
+		}
+		else {
+			printf("send_frame: color managed JPEG failed, sending raw half\n");
+			header.codec = RENDERENGINE_CODEC_RAW_HALF;
+		}
+#else
+		printf("send_frame: JPEG_DISPLAY needs WITH_CLIENT_GPUJPEG and CUDA, sending raw half\n");
+		header.codec = RENDERENGINE_CODEC_RAW_HALF;
+#endif
+	}
+	else if (header.codec != RENDERENGINE_CODEC_RAW_HALF) {
+		printf("send_frame: unknown codec %d, sending raw half\n", header.codec);
+		header.codec = RENDERENGINE_CODEC_RAW_HALF;
+	}
+
+	if (header.codec == RENDERENGINE_CODEC_RAW_HALF) {
+		payload_size = raw_half_bytes;
+		if (on_device) {
+#ifdef WITH_CLIENT_LHC
+			char* buf = frame_buffer(raw_half_bytes);
+			if (buf == NULL || cudaMemcpy(buf, pixels, raw_half_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+				printf("send_frame: cannot download the frame\n");
+				g_connection_error = 1;
+				return header.codec;
+			}
+			payload = buf;
+#endif
+		}
+		else {
+			payload = pixels;
+		}
+	}
+
+	header.payload_size = payload_size;
+	send_data_data((char*)&header, sizeof(header));
+	if (payload_size > 0)
+		send_data_data((char*)payload, payload_size);
+
+	return header.codec;
+}
+
+char* TcpConnection::recv_frame_payload(const renderengine_frame_header& header)
+{
+	if (header.magic != RENDERENGINE_FRAME_MAGIC) {
+		printf("recv_frame: wrong frame magic 0x%08x - protocol mismatch between client and server\n", header.magic);
+		g_connection_error = 1;
+		return NULL;
+	}
+
+	// untrusted size: bound it before allocating/receiving (also avoids a size overflow in frame_buffer)
+	if (header.payload_size > RENDERENGINE_MAX_PAYLOAD_SIZE) {
+		printf("recv_frame: invalid payload size %llu\n", header.payload_size);
+		g_connection_error = 1;
+		return NULL;
+	}
+
+	char* buf = frame_buffer((size_t)header.payload_size);
+	if (buf == NULL) {
+		printf("recv_frame: cannot allocate %llu bytes\n", header.payload_size);
+		g_connection_error = 1;
+		return NULL;
+	}
+	recv_data_data(buf, (size_t)header.payload_size);
+	if (is_error())
+		return NULL;
+
+	return buf;
+}
+
+int TcpConnection::decode_frame(const renderengine_frame_header& header, char* buf,
+	char* dmem, char* pixels, int width, int height, int pixel_bits)
+{
+	if (header.width != width || header.height != height || header.pixel_bits != pixel_bits) {
+		// e.g. the viewport was resized meanwhile - the next frame will match
+		printf("recv_frame: skipping frame %dx%d/%d bit (expected %dx%d/%d bit)\n",
+			header.width, header.height, header.pixel_bits, width, height, pixel_bits);
+		return 1;
+	}
+
+	const size_t out_bytes = (size_t)width * height * 4 * (pixel_bits / 8);
+	void* out = dmem ? (void*)dmem : (void*)pixels;
+
+	switch (header.codec) {
+	case RENDERENGINE_CODEC_RAW_HALF:
+		if (header.payload_size != out_bytes)
+			return 1;
+#ifdef WITH_CLIENT_LHC
+		if (dmem) {
+			if (cudaMemcpy(dmem, buf, out_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+				return 1;
+			return 0;
+		}
+#endif
+		memcpy(pixels, buf, out_bytes);
+		return 0;
+
+	case RENDERENGINE_CODEC_LHC:
+#ifdef WITH_CLIENT_LHC
+		if (g_lhc_decoder == NULL)
+			g_lhc_decoder = new HalfCodec();
+		if (((HalfCodec*)g_lhc_decoder)->decode((const uint8_t*)buf, (size_t)header.payload_size, out, width, height) != 0)
+			return 2;
+		return 0;
+#else
+		printf("recv_frame: LHC codec not compiled in\n");
+		return 1;
+#endif
+
+	case RENDERENGINE_CODEC_JPEG_DISPLAY:
+#ifdef WITH_CLIENT_GPUJPEG
+		return gpujpeg_decode(width, height, 8, (uint8_t*)out, (uint8_t*)buf, (size_t)header.payload_size) == 0 ? 0 : 1;
+#else
+		printf("recv_frame: GPUJPEG not compiled in\n");
+		return 1;
+#endif
+
+	default:
+		printf("recv_frame: unknown codec %d\n", header.codec);
+		return 1;
+	}
+}
+
+int TcpConnection::recv_frame(char* dmem, char* pixels, int width, int height, int pixel_bits,
+	renderengine_frame_header* out_header)
+{
+	renderengine_frame_header header;
+	recv_data_data((char*)&header, sizeof(header));
+	if (is_error())
+		return 1;
+
+	char* buf = recv_frame_payload(header);
+	if (buf == NULL)
+		return 1;
+
+	if (out_header)
+		*out_header = header;
+
+	return decode_frame(header, buf, dmem, pixels, width, height, pixel_bits);
+}
+
+void TcpConnection::unread(const char* data, size_t size)
+{
+	// keep the bytes that were not consumed yet behind the new ones
+	std::string rest = g_unread.substr(g_unread_pos);
+	g_unread.assign(data, size);
+	g_unread += rest;
+	g_unread_pos = 0;
+}
+
+void TcpConnection::discard(size_t size)
+{
+	char tmp[65536];
+	while (size > 0 && !is_error()) {
+		const size_t n = size < sizeof(tmp) ? size : sizeof(tmp);
+		recv_data_data(tmp, n);
+		size -= n;
+	}
+}
+
+bool TcpConnection::wait_readable(int timeout_ms)
+{
+	if (g_unread_pos < g_unread.size())
+		return true;
+
+	init_port();
+	const int id = g_client_id_data[g_port_offset];
+	if (id == -1 || is_error())
+		return false;
+
+	fd_set readfds;
+	FD_ZERO(&readfds);
+	FD_SET(id, &readfds);
+	timeval tv;
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+	return select(id + 1, &readfds, NULL, NULL, &tv) > 0;
 }
 
 void TcpConnection::set_port_offset(int offset)
@@ -1360,7 +1968,8 @@ void TcpConnection::save_bmp(
 
 	char filename[1024];
 
-	sprintf(filename, "%s_%d_pixels.bmp", fn, step);
+	// the prefix comes from the environment: bound the write
+	snprintf(filename, sizeof(filename), "%s_%d_pixels.bmp", fn, step);
 
 	int extrabytes = 4 - ((width * 3) % 4);
 	if (extrabytes == 4)
@@ -1384,6 +1993,10 @@ void TcpConnection::save_bmp(
 	headers[12] = 0;
 
 	FILE* outfile = fopen(filename, "wb+");
+	if (outfile == NULL) {
+		printf("cannot open %s\n", filename);
+		return;
+	}
 
 	fprintf(outfile, "BM");
 

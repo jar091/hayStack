@@ -133,6 +133,7 @@ namespace hs {
                                      anari::SpatialField field);
       anari::Volume create(const TAMRVolume::SP &v);
       anari::Volume create(const StructuredVolume::SP &v);
+      anari::Volume create(const NanoVDBVolume::SP &v);
       anari::Volume create(const std::pair<umesh::UMesh::SP,box3f> &v);
 
       void setColorMapping(anari::Material mat, const std::string &colorName);

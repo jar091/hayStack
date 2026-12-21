@@ -32,6 +32,8 @@ add_library(hayStack
   Spheres.cpp
   StructuredVolume.h
   StructuredVolume.cpp
+  NanoVDBVolume.h
+  NanoVDBVolume.cpp
   TAMRVolume.h
   TAMRVolume.cpp
   ColorMap.h
@@ -69,6 +71,11 @@ if (HS_MPI)
   target_link_libraries(hayStack PUBLIC MPI::MPI_C)
 else()
   target_compile_definitions(hayStack PUBLIC -DHS_FAKE_MPI=1)
+endif()
+
+if (HS_HAVE_NANOVDB)
+  target_include_directories(hayStack SYSTEM PUBLIC ${HS_NANOVDB_INCLUDE_DIR})
+  target_compile_definitions(hayStack PUBLIC -DHS_HAVE_NANOVDB=1)
 endif()
 
 # link to respective version(s) of barney/barney_mpi

@@ -70,6 +70,13 @@ if (HS_USD)
 
 endif()
 
+if(HS_HAVE_NANOVDB)
+  list(APPEND SOURCES
+    content/NanoVDBVolumeContent.h
+    content/NanoVDBVolumeContent.cpp
+  )
+endif()
+
 set(TFE_SOURCES
   external/imgui/imgui.cpp
   external/imgui/imgui_draw.cpp

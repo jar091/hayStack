@@ -44,6 +44,7 @@ namespace hs {
     appendTo(cylinderSets,other.cylinderSets);
     appendTo(capsuleSets,other.capsuleSets);
     appendTo(structuredVolumes,other.structuredVolumes);
+    appendTo(nanoVDBVolumes,other.nanoVDBVolumes);
     appendTo(amr,other.amr);
   }
 
@@ -57,6 +58,8 @@ namespace hs {
     for (auto &v : unsts)
       if (v.first == volume) return true;
     for (auto &v : structuredVolumes)
+      if (v == volume) return true;
+    for (auto &v : nanoVDBVolumes)
       if (v == volume) return true;
     return false;
   }
@@ -113,6 +116,10 @@ namespace hs {
       bounds.spatial.extend(volume->getBounds());
       bounds.scalars.extend(volume->getValueRange());
     }
+    for (auto &volume : nanoVDBVolumes) {
+      bounds.spatial.extend(volume->getBounds());
+      bounds.scalars.extend(volume->getValueRange());
+    }    
     return bounds;
   }
 

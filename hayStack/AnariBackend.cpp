@@ -1131,6 +1131,26 @@ namespace hs {
     return createOfNewField(vol,field);
   }
 
+  /*! NanoVDB grid as an ANARI 'nanovdb' spatial field (barney/VisRTX
+      extension): the field takes the grid buffer as a 1D uint8 array
+      and places the grid by its own transform */
+  anari::Volume AnariBackend::Slot::create(const NanoVDBVolume::SP &vol)
+  {
+    if (vol->texelFormat != NANOVDB_TEXEL_FORMAT_FLOAT)
+      throw std::runtime_error("un-supported scalar type in hanari nanovdb volume");
+    if (auto known = createOfKnownField(vol))
+      return known;
+
+    auto field = anari::newObject<anari::SpatialField>(device, "nanovdb");
+    anari::setParameter(device, field, "filter", "linear");
+    anari::setParameterArray1D
+      (device, field, "data", (const uint8_t*)vol->rawData.data(),
+       vol->rawData.size());
+    anari::commitParameters(device, field);
+
+    return createOfNewField(vol,field);
+  }
+
   anari::Volume AnariBackend::Slot::create(const TAMRVolume::SP &input)
   {
     std::cout << "skipping amr volume ..." << std::endl;

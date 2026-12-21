@@ -598,6 +598,28 @@ namespace hs {
     return volume;
   }
 
+  /*! NanoVDB grid as a barney 'NanoVDB' scalar field: the field
+      takes the grid buffer as uint8 data and places the grid by its
+      own transform */
+  BNVolume BarneyBackend::Slot::create(const NanoVDBVolume::SP &vol)
+  {
+    if (vol->texelFormat != NANOVDB_TEXEL_FORMAT_FLOAT)
+      throw std::runtime_error("unsupported nanovdb volume format");
+
+    BNData data
+      = bnDataCreate(global->context,this->localDataSlotWeWorkOn,
+                     BN_UINT8,vol->rawData.size(),vol->rawData.data());
+    BNScalarField sf
+      = bnScalarFieldCreate(global->context,this->localDataSlotWeWorkOn,"NanoVDB");
+    assert(sf);
+    bnSetData(sf,"data",data);
+    bnRelease(data);
+    bnCommit(sf);
+    BNVolume volume = bnVolumeCreate(global->context,this->localDataSlotWeWorkOn,sf);
+    bnRelease(sf);
+    return volume;
+  }
+
   BNVolume BarneyBackend::Slot::create(const TAMRVolume::SP &model)
   {
     auto input = model->model;

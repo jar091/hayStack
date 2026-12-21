@@ -20,6 +20,9 @@
 #include "viewer/content/RAWVolumeContent.h"
 #include "viewer/content/GESTS.h"
 #include "viewer/content/TAMRContent.h"
+#if HS_HAVE_NANOVDB
+#include "viewer/content/NanoVDBVolumeContent.h"
+#endif
 #include "viewer/content/CylindersFromFile.h"
 #include "viewer/content/SpheresFromFile.h"
 #include "viewer/content/MaterialsTest.h"
@@ -379,6 +382,15 @@ namespace hs {
         content::Capsules::create(this,contentDescriptor);
       // else if (url.type == "en-dump")
       //   ENDumpContent::create(this,contentDescriptor);
+#if HS_HAVE_NANOVDB
+      else if (url.type == "nvdb") 
+        NanoVDBVolumeContent::create(this,url);
+#else
+      else if (url.type == "nvdb")
+        throw std::runtime_error("hayStack was built without NanoVDB support "
+                                 "(NanoVDB headers not found), cannot load '"
+                                 +contentDescriptor+"'");
+#endif
       else if (url.type == "raw") 
         RAWVolumeContent::create(this,url);
       else if (url.type == "gests") 

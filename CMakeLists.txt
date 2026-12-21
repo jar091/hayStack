@@ -88,6 +88,30 @@ if (HS_CUTEE)
   add_subdirectory(submodules/cuteeOWL     EXCLUDE_FROM_ALL)
 endif()
 
+# ------------------------------------------------------------------
+# NanoVDB (header only) for nvdb:// volumes. The headers are searched
+# in the NanoVDB copy of barney next to hayStack (the same NanoVDB
+# version as the renderer), in submodules/openvdb, and in the system;
+# or set HS_NANOVDB_INCLUDE_DIR (directory containing nanovdb/NanoVDB.h)
+# ------------------------------------------------------------------
+option(HS_NANOVDB "Enable NanoVDB volumes (nvdb://)" ON)
+set(HS_HAVE_NANOVDB OFF)
+if (HS_NANOVDB)
+  find_path(HS_NANOVDB_INCLUDE_DIR nanovdb/NanoVDB.h
+    PATHS
+    ${PROJECT_SOURCE_DIR}/../barney/3rdParty/nanovdb/include
+    ${PROJECT_SOURCE_DIR}/submodules/openvdb/nanovdb
+    NO_DEFAULT_PATH)
+  find_path(HS_NANOVDB_INCLUDE_DIR nanovdb/NanoVDB.h)
+  if (HS_NANOVDB_INCLUDE_DIR)
+    message(STATUS "hayStack: NanoVDB headers in ${HS_NANOVDB_INCLUDE_DIR}")
+    set(HS_HAVE_NANOVDB ON)
+  else()
+    message(WARNING "hayStack: NanoVDB headers (nanovdb/NanoVDB.h) not found - "
+      "building without nvdb:// support; set HS_NANOVDB_INCLUDE_DIR")
+  endif()
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})

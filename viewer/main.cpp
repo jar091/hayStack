@@ -439,8 +439,8 @@ namespace hs {
 
   void initAllGPUs()
   {
-#if __APPLE__
-    // no cuda on mac
+#if __APPLE__ || !HS_HAVE_CUDA
+    // no cuda on mac / in CPU builds
 #else
     int numGPUs = 0;
     cudaGetDeviceCount(&numGPUs);
@@ -497,7 +497,7 @@ namespace hs {
 
   std::string getPhysicalString(int gpuID)
   {
-#ifdef __APPLE__
+#if defined(__APPLE__) || !HS_HAVE_CUDA
     return "<cpu>";
 #else
     cudaDeviceProp props;
@@ -514,7 +514,7 @@ namespace hs {
   std::vector<int> selectGPUs(mpi::Comm &world, int localRank, int localSize)
   {
     const char *hcd = getenv("HS_CUDA_DEVICES");
-#ifdef __APPLE__
+#if defined(__APPLE__) || !HS_HAVE_CUDA
     return { -1 };
 #else
     const char *cvd = getenv("CUDA_VISIBLE_DEVICES");

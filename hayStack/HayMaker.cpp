@@ -252,6 +252,11 @@ namespace hs {
         if (createdVolume)
           rootVolumes.push_back(createdVolume);
       }
+      for (auto vol : myData.nanoVDBVolumes) {
+        VolumeHandle createdVolume = impl->create(vol);
+        if (createdVolume)
+          rootVolumes.push_back(createdVolume);
+      }       
       // ------------------------------------------------------------------
       // render all *UN*-structured volumes
       // -----------------------------------------------------------------

@@ -24,6 +24,7 @@
 #include "hayStack/TriangleMesh.h"
 #include "hayStack/Capsules.h"
 #include "hayStack/StructuredVolume.h"
+#include "hayStack/NanoVDBVolume.h"
 #include "hayStack/TAMRVolume.h"
 #include <miniScene/Scene.h>
 #include <umesh/UMesh.h>
@@ -65,6 +66,7 @@ namespace hs {
     std::vector<Cylinders::SP>        cylinderSets;
     std::vector<Capsules::SP>         capsuleSets;
     std::vector<StructuredVolume::SP> structuredVolumes;
+    std::vector<NanoVDBVolume::SP>    nanoVDBVolumes;
     std::vector<TAMRVolume::SP>       amr;
     int                               dataGroupID = -1;
   };
