@@ -60,6 +60,9 @@ namespace hs {
       void finalizeRender();
       /*! clean up and shut down */
       void terminate();
+      void makeCurrent() {}
+      std::vector<std::shared_ptr<void>>
+      volumeDataFor(const LocalModel &next) const { return {}; }
 
       /*! for barney native, we might have multipel GPUs in each
           context, but only one context */
@@ -147,6 +150,9 @@ namespace hs {
 
       inline void release(BNSampler t)  { bnRelease(t); }
       inline void release(BNMaterial m) { bnRelease(m); }
+      /*! (the scene of this backend is never replaced: its objects are
+          kept until the program ends) */
+      template<typename Handle> void releaseHandle(Handle) {}
 
       BNSampler scalarMapper = 0;
       void finalizeSlot();

@@ -17,6 +17,8 @@
 #pragma once
 
 #include "HayMaker.h"
+#include <map>
+#include <memory>
 
 namespace hs {
 
@@ -29,6 +31,36 @@ namespace hs {
     typedef anari::Volume   VolumeHandle;
 
     struct Slot;
+
+    /*! The data of a volume on a device. Scenes with the same data share
+        it: it is not uploaded again, and is not there twice while a scene
+        replaces another one. */
+    struct Devices;
+    struct Field {
+      ~Field();
+      std::shared_ptr<Devices>  devices; // (the device has to stay)
+      anari::Device             device = 0;
+      anari::SpatialField       field = 0;
+      std::shared_ptr<void>     data; // (keeps the address, which is the key)
+    };
+
+    /*! The device(s) and their frames. Another scene for the same data
+        groups and GPUs uses them again: devices are slow to create, and
+        barney does not free all GPU memory of a frame (its denoiser). */
+    struct Devices {
+      ~Devices();
+      /*! the devices of the current scene */
+      static std::shared_ptr<Devices> &current();
+      /*! library, GPUs and data groups they were created for */
+      std::string key;
+      anari::Library library = 0;
+      std::vector<anari::Device> devices;
+      std::vector<anari::Frame>  frames;
+      /*! the slot whose scene is in the frame, per device */
+      std::vector<Slot *>        slots;
+      /*! volume data in use, by device index and address of the data */
+      std::map<std::pair<int,const void *>,std::weak_ptr<Field>> fields;
+    };
 
     static const int slotPerDevice = true; 
     static const int slotPerDataRank = false;
@@ -44,6 +76,9 @@ namespace hs {
       void finalizeRender();
       /*! clean up and shut down */
       void terminate() {}
+      void makeCurrent();
+      std::vector<std::shared_ptr<void>>
+      volumeDataFor(const LocalModel &next) const;
       
       HayMaker *const base;
 
@@ -57,8 +92,7 @@ namespace hs {
       std::vector<Slot *> slots;
       inline int numDevices() const { return devices.size(); }
       std::vector<anari::Device> devices;
-      // the library used to create the device(s)
-      anari::Library library;
+      std::shared_ptr<Devices> shared;
     };
 
     struct Slot {
@@ -66,6 +100,9 @@ namespace hs {
            int mySlotIndex,
            int localDataSlotWeWorkOn,
            typename HayMakerT<AnariBackend>::Slot *impl);
+      ~Slot();
+      /*! put this scene in the frame of the device */
+      void useFrame();
     
       void applyTransferFunction(const TransferFunction &xf);
       // void setTransferFunction(const std::vector<VolumeHandle> &volumes,
@@ -88,6 +125,11 @@ namespace hs {
       std::pair<anari::Material,std::string>create(mini::DisneyMaterial::SP disney);
       std::pair<anari::Material,std::string>create(mini::Material::SP miniMat);
       
+      /*! a volume with data that the device has already; null if it has not */
+      anari::Volume createOfKnownField(const std::shared_ptr<void> &data);
+      /*! a volume with a new field (which this takes over) of some data */
+      anari::Volume createOfNewField(const std::shared_ptr<void> &data,
+                                     anari::SpatialField field);
       anari::Volume create(const TAMRVolume::SP &v);
       anari::Volume create(const StructuredVolume::SP &v);
       anari::Volume create(const std::pair<umesh::UMesh::SP,box3f> &v);
@@ -121,6 +163,9 @@ namespace hs {
 
       inline void release(anari::Sampler t) { anari::release(device, t); }
       inline void release(anari::Material m) { anari::release(device, m); }
+      /*! release an object that is no longer needed here (may be null) */
+      template<typename Handle> void releaseHandle(Handle h)
+      { if (h) anari::release(device, h); }
       
       void finalizeSlot() { PING; }
 
@@ -138,6 +183,8 @@ namespace hs {
       anari::Device device = 0;
       anari::World  model  = 0;
       anari::Camera camera = 0;
+      anari::Renderer renderer = 0;
+      std::vector<std::shared_ptr<Field>> fields;
     };
 
     

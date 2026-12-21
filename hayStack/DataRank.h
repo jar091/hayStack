@@ -42,6 +42,12 @@ namespace hs {
         negative side effects on performance */
     void mergeUnstructuredMeshes();
 
+    /*! add the content of another data rank (it is shared, not copied) */
+    void append(const DataRank &other);
+
+    /*! whether a volume (one of the pointers below) is in here */
+    bool hasVolume(const std::shared_ptr<void> &volume) const;
+
     DataRank() {
       defaultMaterial = mini::DisneyMaterial::create();
     };

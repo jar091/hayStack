@@ -22,8 +22,12 @@
 # include "AnariBackend.h"
 #endif
 #include "hayStack/ColorMap.h"
+#include <set>
 
 namespace hs {
+
+  bool        HayMaker::keepRunning = false;
+  std::string HayMaker::fatalError;
 
   HayMaker::HayMaker(Comm &world,
                      Comm &workers,
@@ -78,6 +82,29 @@ namespace hs {
     }
   }
 
+  template<typename Backend>
+  HayMakerT<Backend>::~HayMakerT()
+  {
+    for (auto slot : perSlot)
+      delete slot;
+  }
+
+  template<typename Backend>
+  HayMakerT<Backend>::Slot::~Slot()
+  {
+    // (a group with several instances is in the list several times)
+    std::set<GroupHandle> groups(rootInstances.groups.begin(),
+                                 rootInstances.groups.end());
+    for (auto group : groups)
+      this->releaseHandle(group);
+    for (auto geom : rootGeoms)
+      this->releaseHandle(geom);
+    for (auto volume : rootVolumes)
+      this->releaseHandle(volume);
+    for (auto light : lights)
+      this->releaseHandle(light);
+  }
+
   BoundsData HayMaker::getWorldBounds() const
   {
     BoundsData bb = localModel.getBounds();
@@ -99,6 +126,13 @@ namespace hs {
   TextureLibrary<Backend>::TextureLibrary(typename Backend::Slot *backend)
     : backend(backend)
   {}
+
+  template<typename Backend>
+  TextureLibrary<Backend>::~TextureLibrary()
+  {
+    for (auto it : alreadyCreated)
+      backend->releaseHandle(it.second);
+  }
 
   template<typename Backend>
   typename Backend::TextureHandle
@@ -199,6 +233,8 @@ namespace hs {
 #if 1
         auto created = impl->createTriangleMesh(content,&this->materialLibrary);
         auto meshGroup = impl->createGroup(created,{});
+        for (auto geom : created)
+          this->releaseHandle(geom); // the group has it
         rootInstances.groups.push_back(meshGroup);
         affine3f xfm;
         rootInstances.xfms.push_back((const affine3f&)xfm);
@@ -293,7 +329,10 @@ namespace hs {
       auto handle = this->create(mesh,&this->materialLibrary);
       if (handle) meshes.push_back(handle);
     }
-    return this->createGroup(meshes,{});
+    auto group = this->createGroup(meshes,{});
+    for (auto mesh : meshes)
+      this->releaseHandle(mesh); // the group has it
+    return group;
   }
 
 

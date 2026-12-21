@@ -18,11 +18,49 @@
 
 namespace hs {
 
+  template<typename T>
+  static void appendTo(std::vector<T> &ours, const std::vector<T> &others)
+  { ours.insert(ours.end(),others.begin(),others.end()); }
+
+  void DataRank::append(const DataRank &other)
+  {
+    bool hasEnvMap = false;
+    for (auto mini : minis)
+      if (mini && mini->envMapLight) hasEnvMap = true;
+    for (auto mini : other.minis) {
+      if (mini && mini->envMapLight && hasEnvMap) {
+        // only one environment map: this scene is added without its lights
+        mini = std::make_shared<mini::Scene>(*mini);
+        mini->envMapLight = {};
+        mini->quadLights.clear();
+        mini->dirLights.clear();
+      }
+      if (mini && mini->envMapLight) hasEnvMap = true;
+      minis.push_back(mini);
+    }
+    appendTo(unsts,other.unsts);
+    appendTo(triangleMeshes,other.triangleMeshes);
+    appendTo(sphereSets,other.sphereSets);
+    appendTo(cylinderSets,other.cylinderSets);
+    appendTo(capsuleSets,other.capsuleSets);
+    appendTo(structuredVolumes,other.structuredVolumes);
+    appendTo(amr,other.amr);
+  }
+
   /*! this is an optimization in particular for models (like lander)
     where one rank might get multiple "smaller" unstructured
     meshes -- if each of these become their own volumes, with
     their own acceleration strcutre, etc, then that may have some
     negative side effects on performance */
+  bool DataRank::hasVolume(const std::shared_ptr<void> &volume) const
+  {
+    for (auto &v : unsts)
+      if (v.first == volume) return true;
+    for (auto &v : structuredVolumes)
+      if (v == volume) return true;
+    return false;
+  }
+
   void DataRank::mergeUnstructuredMeshes()
   {
     if (unsts.empty())

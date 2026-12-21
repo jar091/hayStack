@@ -88,7 +88,6 @@ else()
   # explicitly don't link to barney - we'll get everything through
   # anari.
   target_compile_definitions(hayStack PUBLIC -DNO_BARNEY=1)
-  target_compile_definitions(hayStack PUBLIC -DHS_FAKE_MPI=1)
 endif()
 
 

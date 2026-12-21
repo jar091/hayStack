@@ -161,6 +161,10 @@ if (HS_BLENDER)
     ${SOURCES_BLENDER}
 
     blender/blender.cpp
+    blender/CommandLine.cpp
+    blender/CommandLine.h
+    blender/SceneServer.cpp
+    blender/SceneServer.h
 
     blender/renderengine_tcp.cpp
     blender/renderengine_tcp.h

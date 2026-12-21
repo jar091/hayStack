@@ -1,24 +1,27 @@
-// ======================================================================== //
-// Copyright 2022-2022 Ingo Wald                                            //
-// Copyright 2022-2025 IT4Innovations, VSB - Technical University of Ostrava//
-//                                                                          //
-// Licensed under the Apache License, Version 2.0 (the "License");          //
-// you may not use this file except in compliance with the License.         //
-// You may obtain a copy of the License at                                  //
-//                                                                          //
-//     http://www.apache.org/licenses/LICENSE-2.0                           //
-//                                                                          //
-// Unless required by applicable law or agreed to in writing, software      //
-// distributed under the License is distributed on an "AS IS" BASIS,        //
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. //
-// See the License for the specific language governing permissions and      //
-// limitations under the License.                                           //
-// ======================================================================== //
+// #####################################################################################################################
+// # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
+// #
+// # This program is free software : you can redistribute it and/or modify
+// # it under the terms of the GNU General Public License as published by
+// # the Free Software Foundation, either version 3 of the License, or
+// # (at your option) any later version.
+// #
+// # This program is distributed in the hope that it will be useful,
+// # but WITHOUT ANY WARRANTY; without even the implied warranty of
+// # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+// # GNU General Public License for more details.
+// #
+// # You should have received a copy of the GNU General Public License
+// # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// #
+// #####################################################################################################################
 
 #ifndef __RENDERENGINE_TCP_H__
 #define __RENDERENGINE_TCP_H__
 
 #include <stdlib.h>
+#include <string>
+#include "renderengine_api.h"
 
 #    ifdef _WIN32
 
@@ -45,13 +48,12 @@
 #  include <libgpujpeg/gpujpeg_encoder.h>
 #endif
 
-//#define TCP_OPTIMIZATION
-//#define TCP_FLOAT
+#define TCP_OPTIMIZATION
 #define MAX_CONNECTIONS 100
 
 
 class TcpConnection {
-private:
+protected:
 	int g_port_offset = -1;
 
 	int g_server_id_cam[MAX_CONNECTIONS];
@@ -70,6 +72,12 @@ private:
 	sockaddr_in g_server_sockaddr_data[MAX_CONNECTIONS];
 
 	bool g_is_server = true;
+	int g_port_cam = 7001;
+	int g_port_data = 7000;
+	std::string g_server_cam = "localhost";
+	std::string g_server_data = "localhost";
+
+	int frame = 0;
 
 #ifdef WITH_CLIENT_GPUJPEG
 	gpujpeg_encoder* g_encoder = NULL;
@@ -80,46 +88,56 @@ private:
 	gpujpeg_decoder* g_decoder = NULL;
 #endif
 public:
-	void write_data_kernelglobal(void* data, size_t size);
-	bool read_data_kernelglobal(void* data, size_t size);
-	void close_kernelglobal();
+	TcpConnection();
+	virtual void write_data_kernelglobal(void* data, size_t size);
+	virtual bool read_data_kernelglobal(void* data, size_t size);
+	virtual void close_kernelglobal();
 
-	bool is_error();
+	virtual bool is_error();
 
-	void init_sockets_cam(const char* server = NULL, int port_cam = 0, int port_data = 0, bool is_server = true);
-	void init_sockets_data(const char* server = NULL, int port = 0, bool is_server = true);
+	virtual void init_sockets_cam(const char* server = NULL, int port_cam = 0, int port_data = 0, bool is_server = true);
+	virtual void init_sockets_data(const char* server = NULL, int port = 0, bool is_server = true);
 
-	bool client_check();
-	bool server_check();
+	virtual bool client_check();
+	virtual bool server_check();
 
-	void client_close();
-	void server_close();
+	virtual void client_close();
+	virtual void server_close();
 
-	void send_data_cam(char* data, size_t size, bool ack = true);
-	void recv_data_cam(char* data, size_t size, bool ack = true);
+	virtual void send_data_cam(char* data, size_t size, char ack = 0);
+	virtual void recv_data_cam(char* data, size_t size, char ack = 0);
 
-	void send_data_data(char* data, size_t size, bool ack = true);
-	void recv_data_data(char* data, size_t size, bool ack = true);
+	virtual void send_data_data(char* data, size_t size, char ack = 0);
+	virtual void recv_data_data(char* data, size_t size, char ack = 0);
 
-	void send_gpujpeg(char* dmem, char* pixels, int width, int height);
-	void recv_gpujpeg(char* dmem, char* pixels, int width, int height);
-	void recv_decode(char* dmem, char* pixels, int width, int height, int frame_size);
+	virtual void send_gpujpeg(char* dmem, char* pixels, int width, int height, int format);
+	virtual void recv_gpujpeg(char* dmem, char* pixels, int width, int height, int format);
+	virtual void recv_decode(char* dmem, char* pixels, int width, int height, int frame_size);
 
-	void rgb_to_yuv_i420(
+	virtual void rgb_to_yuv_i420(
 		unsigned char* destination, unsigned char* source, int tile_h, int tile_w);
 
-	void yuv_i420_to_rgb(
+	virtual void yuv_i420_to_rgb(
 		unsigned char* destination, unsigned char* source, int tile_h, int tile_w);
 
-	void yuv_i420_to_rgb_half(
+	virtual void yuv_i420_to_rgb_half(
 		unsigned short* destination, unsigned char* source, int tile_h, int tile_w);
 
-	void rgb_to_half(
+	virtual void rgb_to_half(
 		unsigned short* destination, unsigned char* source, int tile_h, int tile_w);
 
-	void set_port_offset(int offset);
+	virtual void set_port_offset(int offset);
 
-private:
+	virtual void save_bmp(
+		int width,
+		int height,
+		char* pixels,
+		int step);
+
+	virtual void set_frame(int f) { frame = f; }
+	virtual int get_frame() { return frame; }
+
+protected:
 	int setsock_tcp_windowsize(int inSock, int inTCPWin, int inSend);
 	bool init_wsa();
 	void init_port();
@@ -140,15 +158,17 @@ private:
 #ifdef WITH_CLIENT_GPUJPEG
 	int gpujpeg_encode(int width,
 		int height,
+		int format,
 		uint8_t* input_image,
 		uint8_t* image_compressed,
-		int& image_compressed_size);
+		size_t& image_compressed_size);
 
 	int gpujpeg_decode(int width,
 		int height,
+		int format,
 		uint8_t* input_image,
 		uint8_t* image_compressed,
-		int& image_compressed_size);
+		size_t image_compressed_size);
 #endif
 };
 

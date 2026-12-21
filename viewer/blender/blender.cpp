@@ -18,6 +18,8 @@
 
 #include "hayStack/HayMaker.h"
 #include "viewer/DataLoader.h"
+#include "CommandLine.h"
+#include "SceneServer.h"
 #if HS_HAVE_CUDA
 # include <cuda_runtime.h>
 #endif
@@ -41,76 +43,13 @@ namespace hs {
 
 	double t_last_render;
 
-	typedef enum {
-		DPMODE_NOT_SPECIFIED,
-		DPMODE_DATA_PARALLEL,
-		DPMODE_DATA_REPLICATED
-	} DPMode;
-
-	struct FromCL {
-		/*! data groups per rank. '0' means 'auto - use few as we can, as
-			many as we have to fit for given number of ranks */
-		int dpr = 0;
-		/*! num data groups. '0' will become '1' by default, but allows us
-			for specifying 'hasn't been specified', which in turn allows
-			the mpi mode to set it to either '1' or '1 per rank' depending
-			on choesn dpmode */
-		int ndg = 0;
-
-		bool forceSingleGPU = false;
-
-		DPMode dpMode = DPMODE_NOT_SPECIFIED;
-
-		/*! which color map to use for color mapping (if applicable) */
-		int cmID = 0;
-
-		bool mergeUnstructuredMeshes = false;
-		bool useBackground = true;
-		float ambientRadiance = .6f;
-		std::string xfFileName = "";
-		std::string outFileName = "hayStack.png";
-		vec2i fbSize = { 800,600 };
-		bool createHeadNode = false;
-		int  numExtraDisplayRanks = 0;
-		int  numFramesAccum = 1;
-		int  spp = 1;
-		bool verbose = true;
-		struct {
-			vec3f vp = vec3f(0.f);
-			vec3f vi = vec3f(0.f);
-			vec3f vu = vec3f(0.f, 1.f, 0.f);
-			float fovy = 60.f;
-		} camera;
-		bool measure = 0;
-		std::string envMapFileName;
-
-		int port = 7000;
-	};
-	FromCL fromCL;
+	CommandLine fromCL;
 
 	// std::string FromCL::outFileName = "hayStack.png";
 	// bool FromCL::measure = 0;
 	// bool FromCL::verbose = true;
 
 	inline bool verbose() { return fromCL.verbose; }
-
-	void usage(const std::string& error = "")
-	{
-		std::cout << "./hs{Offline,Viewer,ViewerQT} ... <args>" << std::endl;
-		std::cout << "w/ args:" << std::endl;
-		std::cout << "-xf file.xf   ; specify transfer function" << std::endl;
-		if (!error.empty())
-			throw std::runtime_error("fatal error: " + error);
-		exit(0);
-	}
-
-	inline mini::common::vec3f get3f(char** av, int& i)
-	{
-		float x = std::stof(av[++i]);
-		float y = std::stof(av[++i]);
-		float z = std::stof(av[++i]);
-		return mini::common::vec3f(x, y, z);
-	}
 
 	size_t computeHashFromString(const char* s)
 	{
@@ -329,7 +268,7 @@ void display_fps(int samples, double render_time, double render_time_accu, int s
 	}
 }
 
-int main(int ac, char** av)
+static int runServer(int ac, char** av)
 {
 	/*! init ALL gpus - let's do that right away, so gpus are
 		initailized before mpi even gets to run */
@@ -368,122 +307,11 @@ int main(int ac, char** av)
 
 	world.barrier();
 
-	bool hanari = true;
-	DynamicDataLoader loader(world);
-	for (int i = 1; i < ac; i++) {
-		const std::string arg = av[i];
-		if (arg[0] != '-') {
-			loader.addContent(arg);
-		}
-		else if (arg == "--no-bg") {
-			fromCL.useBackground = false;
-		}
-		else if (arg == "-bg") {
-			fromCL.useBackground = true;
-		}
-		else if (arg == "-dp" || arg == "--data-parallel") {
-			fromCL.dpMode = DPMODE_DATA_PARALLEL;
-		}
-		else if (arg == "-sg" || arg == "--single-gpu") {
-			fromCL.forceSingleGPU = true;
-		}
-		else if (arg == "-dp1" || arg == "-dpsg" || arg == "--data-parallel-single-gpu") {
-			fromCL.dpMode = DPMODE_DATA_PARALLEL;
-			fromCL.forceSingleGPU = true;
-		}
-		else if (arg == "-dr" || arg == "--data-replicated") {
-			fromCL.dpMode = DPMODE_DATA_REPLICATED;
-		}
-		else if (arg == "-cm" || arg == "--color-map") {
-			fromCL.cmID = std::stoi(av[++i]);
-		}
-		else if (arg == "-env" || arg == "--env-map") {
-			fromCL.envMapFileName = av[++i];
-			loader.sharedLights.envMap = fromCL.envMapFileName;
-		}
-		else if (arg == "--num-frames") {
-			fromCL.numFramesAccum = std::stoi(av[++i]);
-		}
-		else if (arg == "--ambient") {
-			fromCL.ambientRadiance = std::stof(av[++i]);
-		}
-		else if (arg == "-spp" || arg == "-ppp" || arg == "--paths-per-pixel") {
-			fromCL.spp = std::stoi(av[++i]);
-		}
-		else if (arg == "-mum" || arg == "--merge-unstructured-meshes" || arg == "--merge-umeshes") {
-			fromCL.mergeUnstructuredMeshes = true;
-		}
-		else if (arg == "--no-mum") {
-			fromCL.mergeUnstructuredMeshes = false;
-		}
-		else if (arg == "--default-radius") {
-			loader.defaultRadius = std::stof(av[++i]);
-		}
-		else if (arg == "--measure") {
-			fromCL.measure = true;
-		}
-		else if (arg == "-o") {
-			fromCL.outFileName = av[++i];
-		}
-		else if (arg == "--dir-light") {
-			mini::DirLight light;
-			light.direction = get3f(av, i);
-			light.radiance = get3f(av, i);
-			loader.sharedLights.directional.push_back(light);
-		}
-		else if (arg == "--camera-pdu") {
-			fromCL.camera.vp = get3f(av, i);
-			fromCL.camera.vi = fromCL.camera.vp + get3f(av, i);
-			fromCL.camera.vu = get3f(av, i);
-		}
-		else if (arg == "--camera") {
-			fromCL.camera.vp = get3f(av, i);
-			fromCL.camera.vi = get3f(av, i);
-			fromCL.camera.vu = get3f(av, i);
-		}
-		else if (arg == "-fovy") {
-			fromCL.camera.fovy = std::stof(av[++i]);
-		}
-		else if (arg == "-xf") {
-			fromCL.xfFileName = av[++i];
-		}
-		else if (arg == "-res" || arg == "-os" || arg == "--output-size") {
-			fromCL.fbSize.x = std::stoi(av[++i]);
-			fromCL.fbSize.y = std::stoi(av[++i]);
-		}
-		else if (arg == "-ndg") {
-			fromCL.ndg = std::stoi(av[++i]);
-			fromCL.dpMode
-				= (fromCL.ndg == 1)
-				? DPMODE_DATA_REPLICATED
-				: DPMODE_DATA_PARALLEL;
-		}
-		else if (arg == "-dpr") {
-			fromCL.dpr = std::stoi(av[++i]);
-		}
-		else if (arg == "-nhn" || arg == "--no-head-node") {
-			fromCL.createHeadNode = false;
-		}
-		else if (arg == "-hn" || arg == "-chn" ||
-			arg == "--head-node" || arg == "--create-head-node") {
-			fromCL.createHeadNode = true;
-		}
-		else if (arg == "-h" || arg == "--help") {
+	for (int i = 1; i < ac; i++)
+		if (std::string(av[i]) == "-h" || std::string(av[i]) == "--help")
 			usage();
-		}
-		else if (arg == "-anari" || arg == "--hanari") {
-			hanari = true;
-		}
-		else if (arg == "-native" || arg == "--native") {
-			hanari = false;
-		}
-		else if (arg == "-port") {
-			fromCL.port = std::stoi(av[++i]);
-		}
-		else {
-			usage("unknown cmd-line argument '" + arg + "'");
-		}
-	}
+	fromCL.parse(std::vector<std::string>(av + 1, av + ac));
+	const bool hanari = fromCL.hanari;
 
 	int localRank = 0, localSize = 1;
 #if HS_MPI
@@ -501,111 +329,30 @@ int main(int ac, char** av)
 	const bool isHeadNode = fromCL.createHeadNode && (world.rank == 0);
 	hs::mpi::Comm workers = world.split(!isHeadNode);
 
-	if (world.size > 1 && fromCL.dpMode == DPMODE_NOT_SPECIFIED)
-		throw std::runtime_error("you're running haystack in MPI mode, and with more than one rank, but didn't specify num data groups (-ndg <n>), or whether you want to run data parallel (-dp|--data-parallel) or data replicated (-dr|--data-replicated). Just to make sure we're not actually running the wrong mode I'll hereby bail out ...");
-
-	if (fromCL.ndg == 0) {
-		if (fromCL.dpMode == DPMODE_DATA_PARALLEL && world.size > 1)
-			// we _are_ run in mpi mode with more than one rank, and in data
-			// _parallel_mode. if not otherwise specified, use one data
-			// group per rank
-			fromCL.ndg = world.size;
-		else
-			fromCL.ndg = 1;
-	}
+	fromCL.numDataGroups(world.size); // (throws if it is not specified, but has to be)
 
 	TcpConnection blenderClientTcp;
 	//blenderClientTcp.init_sockets_cam(fromCL.server.c_str(), fromCL.port_cam, fromCL.port_data);
-	blenderClientTcp.init_sockets_data("localhost", fromCL.port);
-
-	int numDataGroupsGlobally = fromCL.ndg;
-	int dataPerRank = fromCL.dpr;
-	LocalModel thisRankData;
-	thisRankData.colorMapIndex = fromCL.cmID;
-	if (!isHeadNode) {
-		loader.loadData(thisRankData, numDataGroupsGlobally, dataPerRank, verbose());
-	}
-	if (fromCL.mergeUnstructuredMeshes) {
-		std::cout << "merging potentially separate unstructured meshes into single mesh" << std::endl;
-		thisRankData.mergeUnstructuredMeshes();
-		std::cout << "done mergine umeshes..." << std::endl;
-	}
-
-	int numDataGroupsLocally = thisRankData.size();
-	world.barrier();
-	HayMaker* hayMaker
-		= hanari
-		? HayMaker::createAnariImplementation(world,
-			/* the workers */workers,
-			fromCL.spp,
-			fromCL.ambientRadiance,
-			fromCL.useBackground,
-			thisRankData,
-			gpuIDs,
-			verbose())
-		: HayMaker::createBarneyImplementation(world,
-			/* the workers */workers,
-			fromCL.spp,
-			fromCL.ambientRadiance,
-			fromCL.useBackground,
-			thisRankData,
-			gpuIDs,
-			verbose());
-	// #if HANARI
-	//     hayMaker = new HayMakerT<AnariBackend>(world,
-	//                                            /* the workers */workers,
-	//                                            thisRankData,
-	//                                            verbose());
-	// #else
-	// #endif
-	//   } else 
-	//     hayMaker = new HayMakerT<BarneyBackend>(world,
-	//                                             /* the workers */workers,
-	//                                             thisRankData,
-	//                                             verbose());
-
-	world.barrier();
-	const BoundsData worldBounds = hayMaker->getWorldBounds();
-	bool modelHasVolumeData = !worldBounds.scalars.empty();
-
+	// (only rank 0 talks to the client, the others would wait for a connection of their own)
 	if (world.rank == 0)
-		std::cout << MINI_TERMINAL_CYAN
-		<< "#hs: world bounds is " << worldBounds
-		<< MINI_TERMINAL_DEFAULT << std::endl;
+		blenderClientTcp.init_sockets_data("localhost", fromCL.port);
 
-	if (fromCL.camera.vp == fromCL.camera.vi) {
-		fromCL.camera.vp
-			= worldBounds.spatial.center()
-			+ mini::common::vec3f(-.3f, .7f, +1.f) * worldBounds.spatial.span();
-		fromCL.camera.vi = worldBounds.spatial.center();
-	}
-
-	world.barrier();
-	if (world.rank == 0)
-		std::cout << MINI_TERMINAL_CYAN
-		<< "#hs: creating barney context"
-		<< MINI_TERMINAL_DEFAULT << std::endl;
-	// hayMaker->createBarney();
-	world.barrier();
-	if (world.rank == 0)
-		std::cout << MINI_TERMINAL_CYAN
-		<< "#hs: building barney data groups"
-		<< MINI_TERMINAL_DEFAULT << std::endl;
-	if (!isHeadNode)
-		hayMaker->buildSlots();
+	// the scene; it can be replaced while the server runs
+	SceneServer* sceneServer = new SceneServer(world, workers, gpuIDs, isHeadNode, fromCL);
+	sceneServer->begin();
 
 	world.barrier();
 
 	Renderer* renderer = nullptr;
 	if (world.size == 1)
 		// no MPI, render direcftly
-		renderer = hayMaker;
+		renderer = sceneServer;
 	else if (world.rank == 0)
 		// we're in MPI mode, _and_ the rank that runs the viewer
-		renderer = new MPIRenderer(world, hayMaker);
+		renderer = new MPIRenderer(world, sceneServer);
 	else {
 		// we're in MPI mode, but one of the passive workers (ie NOT running the viewer)
-		MPIRenderer::runWorker(world, hayMaker);
+		MPIRenderer::runWorker(world, sceneServer);
 		world.barrier();
 		hs::mpi::finalize();
 
@@ -632,12 +379,7 @@ int main(int ac, char** av)
 	void* fbPointer = NULL;
 
 	std::vector<char> pixels_buf_empty;
-	HsDataRender hsDataRender, hsDataRenderRcv;
-
-	TransferFunction xf;
-	xf.colorMap.resize(sizeof(hsDataRender.colorMap) / sizeof(vec4f));
-	xf.domain = range1f(0.f, 1.0f);
-
+	std::vector<char> hsDataRenderRcv;
 	int total_samples = 0;
 	hs::Camera camera;
 
@@ -645,17 +387,18 @@ int main(int ac, char** av)
 
 	/////////
 
-	HsDataState hsDataState;
+	BRaaSHPCDataState hsDataState;
 	memset(&hsDataState, 0, sizeof(hsDataState));
-	hsDataState.world_bounds_spatial_lower[0] = worldBounds.spatial.lower[0];
-	hsDataState.world_bounds_spatial_lower[1] = worldBounds.spatial.lower[1];
-	hsDataState.world_bounds_spatial_lower[2] = worldBounds.spatial.lower[2];
-	hsDataState.world_bounds_spatial_upper[0] = worldBounds.spatial.upper[0];
-	hsDataState.world_bounds_spatial_upper[1] = worldBounds.spatial.upper[1];
-	hsDataState.world_bounds_spatial_upper[2] = worldBounds.spatial.upper[2];
-
-	hsDataState.scalars_range[0] = worldBounds.scalars.lo;
-	hsDataState.scalars_range[1] = worldBounds.scalars.hi;
+	auto setWorldBounds = [&]() {
+		const BoundsData& worldBounds = sceneServer->getWorldBounds();
+		for (int i = 0; i < 3; i++) {
+			hsDataState.world_bounds_spatial_lower[i] = worldBounds.spatial.lower[i];
+			hsDataState.world_bounds_spatial_upper[i] = worldBounds.spatial.upper[i];
+		}
+		hsDataState.scalars_range[0] = worldBounds.scalars.lo;
+		hsDataState.scalars_range[1] = worldBounds.scalars.hi;
+	};
+	setWorldBounds();
 
 	/////////
 
@@ -677,9 +420,20 @@ int main(int ac, char** av)
 			break;
 		}
 
-		blenderClientTcp.recv_data_data((char*)&hsDataRenderRcv, sizeof(HsDataRender));
-		if (blenderClientTcp.is_error()) {
-			throw std::runtime_error("TCP Error!");
+		//blenderClientTcp.recv_data_data((char*)&hsDataRenderRcv, sizeof(HsDataRender));
+		//if (blenderClientTcp.is_error()) {
+		//	throw std::runtime_error("TCP Error!");
+		//}
+
+		int cyclesphiDataRenderSize = 0;
+		blenderClientTcp.recv_data_data((char*)&cyclesphiDataRenderSize, sizeof(int));
+
+		if (hsDataRenderRcv.size() != cyclesphiDataRenderSize) {
+			hsDataRenderRcv.resize(cyclesphiDataRenderSize);
+		}
+
+		if (hsDataRenderRcv.size() > 0) {
+			blenderClientTcp.recv_data_data((char*)hsDataRenderRcv.data(), hsDataRenderRcv.size());
 		}
 
 		if (pixels_buf_empty.size() != sizeof(uint32_t) * g_renderengine_data_rcv.width * g_renderengine_data_rcv.height) {
@@ -691,6 +445,18 @@ int main(int ac, char** av)
 			// cam_change
 			if (/*renderer == NULL || */ memcmp(&g_renderengine_data, &g_renderengine_data_rcv, sizeof(renderengine_data))) {
 				memcpy(&g_renderengine_data, &g_renderengine_data_rcv, sizeof(renderengine_data));
+
+				if (!sceneServer->xfFileName().empty()) {
+					try {
+						TransferFunction xf;
+						xf.load(sceneServer->xfFileName());
+						renderer->setTransferFunction(xf);
+					}
+					catch (const std::exception& ex) {
+						// (e.g. it is being written now)
+						std::cerr << "#hs: " << ex.what() << ", the current one is kept" << std::endl;
+					}
+				}
 
 				//Camera cam = renderer->getCamera();
 				renderer->resetAccumulation();
@@ -723,7 +489,7 @@ int main(int ac, char** av)
 					camera.fovy = g_renderengine_data_rcv.cam.lens;
 
 				//TODO
-				//camera.type = (hs::CameraType)g_renderengine_data_rcv.cam.view_perspective;
+				//camera.type = (hs::CameraType)g_renderengine_data_rcv.cam.view_perspective;				
 
 				mul_point(camera.vp, g_renderengine_data_rcv.cam.transform_inverse_view_matrix, fromCL.camera.vp);
 				mul_point(camera.vi, g_renderengine_data_rcv.cam.transform_inverse_view_matrix, fromCL.camera.vi);
@@ -740,16 +506,10 @@ int main(int ac, char** av)
 			// 	continue;
 			// }
 
-			if (memcmp(&hsDataRender, &hsDataRenderRcv, sizeof(HsDataRender))) {
-				memcpy(&hsDataRender, &hsDataRenderRcv, sizeof(HsDataRender));
-
-				memcpy(xf.colorMap.data(), hsDataRender.colorMap, sizeof(vec4f) * xf.colorMap.size());
-				xf.domain = range1f(hsDataRender.domain[0], hsDataRender.domain[1]);
-				xf.baseDensity = hsDataRender.baseDensity;
-
-				//renderer->setColorMap(haystack_data);
-				renderer->setTransferFunction(xf);
-				renderer->resetAccumulation();
+			// a new scene (the client sends its Command Script when it changes)
+			const std::string clientText(hsDataRenderRcv.begin(), hsDataRenderRcv.end());
+			if (SceneServer::isScene(clientText) && renderer->setScene(clientText)) {
+				setWorldBounds();
 				total_samples = 0;
 			}
 
@@ -759,7 +519,7 @@ int main(int ac, char** av)
 			//renderer->renderFrame();
 			double t0 = getCurrentTime();
 			//renderer->renderFrame(fromCL.spp);
-			for (int i = 0; i < fromCL.numFramesAccum; i++)
+			for (int i = 0; i < sceneServer->numFramesAccum(); i++)
 				renderer->renderFrame();
 			double t1 = getCurrentTime();
 			static double sum_t = 0.f;
@@ -814,4 +574,18 @@ int main(int ac, char** av)
 	hs::mpi::finalize();
 
 	return 0;
+}
+
+int main(int ac, char** av)
+{
+	try {
+		return runServer(ac, av);
+	}
+	catch (const std::exception& ex) {
+		// (without this, an error at the start ends the server without a message on some systems)
+		std::cout << std::flush;
+		std::cerr << "#hs: error: " << ex.what() << std::endl;
+		// (not exit(): with MPI the other ranks have to be ended, too)
+		std::_Exit(1);
+	}
 }

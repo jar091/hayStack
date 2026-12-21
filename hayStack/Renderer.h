@@ -17,6 +17,7 @@
 #pragma once
 
 #include "hayStack/TransferFunction.h"
+#include <string>
 
 /* parallel renderer abstraction */
 namespace hs {
@@ -41,6 +42,7 @@ namespace hs {
   /*! base abstraction for any renderer - no matter whether its a
       single node or multiple workers on the back */
   struct Renderer {
+    virtual ~Renderer() = default;
 
     virtual void setTransferFunction(const TransferFunction &xf) {}
     virtual void renderFrame() {}
@@ -54,6 +56,9 @@ namespace hs {
     virtual void setLights(float ambient,
                            const std::vector<PointLight> &pointLights,
                            const std::vector<DirLight> &dirLights) {}
+    /*! replace the whole scene by the one of the text (viewer/blender/SceneServer.h);
+        returns whether it changed */
+    virtual bool setScene(const std::string &text) { return false; }
   };
 
 }

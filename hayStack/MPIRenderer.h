@@ -42,6 +42,7 @@ namespace hs {
     void setLights(float ambient,
                    const std::vector<PointLight> &pointLights,
                    const std::vector<DirLight> &dirLights) override;
+    bool setScene(const std::string &text) override;
 
     static void runWorker(Comm &comm,
                           Renderer *client);

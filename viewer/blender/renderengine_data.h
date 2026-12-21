@@ -1,68 +1,76 @@
-// ======================================================================== //
-// Copyright 2022-2022 Ingo Wald                                            //
-// Copyright 2022-2025 IT4Innovations, VSB - Technical University of Ostrava//
-//                                                                          //
-// Licensed under the Apache License, Version 2.0 (the "License");          //
-// you may not use this file except in compliance with the License.         //
-// You may obtain a copy of the License at                                  //
-//                                                                          //
-//     http://www.apache.org/licenses/LICENSE-2.0                           //
-//                                                                          //
-// Unless required by applicable law or agreed to in writing, software      //
-// distributed under the License is distributed on an "AS IS" BASIS,        //
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. //
-// See the License for the specific language governing permissions and      //
-// limitations under the License.                                           //
-// ======================================================================== //
+// #####################################################################################################################
+// # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
+// #
+// # This program is free software : you can redistribute it and/or modify
+// # it under the terms of the GNU General Public License as published by
+// # the Free Software Foundation, either version 3 of the License, or
+// # (at your option) any later version.
+// #
+// # This program is distributed in the hope that it will be useful,
+// # but WITHOUT ANY WARRANTY; without even the implied warranty of
+// # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+// # GNU General Public License for more details.
+// #
+// # You should have received a copy of the GNU General Public License
+// # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// #
+// #####################################################################################################################
 
 #ifndef __RENDERENGINE_DATA_H__
 #define __RENDERENGINE_DATA_H__
 
-typedef struct renderengine_cam {
-	float transform_inverse_view_matrix[12];
+struct alignas(16) renderengine_cam {
+	int magic_number = 999; // ack
 
-	float lens;
-	float clip_start;
-	float clip_end;
+	float transform_inverse_view_matrix[12] = {};
 
-	float sensor_width;
-	float sensor_height;
-	int sensor_fit;
+	float lens = 0;
+	float clip_start = 0;
+	float clip_end = 0;
 
-	float shift_x;
-	float shift_y;
+	float sensor_width = 0;
+	float sensor_height = 0;
+	int sensor_fit = 0;
 
-	float interocular_distance;
-	float convergence_distance;
+	float shift_x = 0;
+	float shift_y = 0;
 
-	float view_camera_zoom;
-	float view_camera_offset[2];
-	int use_view_camera;
-	int view_perspective;
-}renderengine_cam;
+	float interocular_distance = 0;
+	float convergence_distance = 0;
 
-typedef struct renderengine_data {
+	float view_camera_zoom = 0;
+	float view_camera_offset[2] = {};
+	int use_view_camera = 0;
+	int view_perspective = 0;
+
+	// Explicit padding to preserve 16-byte alignment
+	int _pad[2];
+};
+
+struct alignas(16) renderengine_data {
+	int magic_number = 999; // ack
+
 	//char filename[1024];
-	int width, height;
+	int width = 0, height = 0;
 	//int step_samples;
-	int reset;
+	int reset = 0;
+	int frame = 0;
 
-	struct renderengine_cam cam;
+	renderengine_cam cam = {};
+};
 
-}renderengine_data;
+//typedef struct BRaaSHPCDataRender {
+//	float colorMap[4 * 128];
+//	float domain[2];
+//	float baseDensity;
+//}BRaaSHPCDataRender;
 
-typedef struct HsDataRender {
-	float colorMap[4 * 128];
-	float domain[2];
-	float baseDensity;
-}HsDataRender;
-
-typedef struct HsDataState {
-	float world_bounds_spatial_lower[3];
-	float world_bounds_spatial_upper[3];
-	float scalars_range[2];
-	int samples;
-	float fps;
-} HsDataState;
+struct alignas(16) BRaaSHPCDataState {
+	float world_bounds_spatial_lower[3] = {};
+	float world_bounds_spatial_upper[3] = {};
+	float scalars_range[2] = {};
+	int samples = 0;
+	float fps = 0;
+};
 
 #endif

@@ -234,6 +234,9 @@ namespace hs {
 
     localModel.resize(dataPerRank);
 
+    // an error must not keep this rank from the barriers below: the others wait there
+    std::exception_ptr error;
+    try {
     for (int i=0;i<dataPerRank;i++) {
       int dataGroupID = (workers.rank*dataPerRank+i) % numDataRanks;
       if (verbose) {
@@ -274,6 +277,9 @@ namespace hs {
         lights->dirLights = sharedLights.directional;
         localModel.dataGroups[i].minis.push_back(lights);
       }
+    } catch (...) {
+      error = std::current_exception();
+    }
 
     if (verbose) {
       workers.barrier();
@@ -281,6 +287,8 @@ namespace hs {
         std::cout << "#hv: all workers done loading their data..." << std::endl;
       workers.barrier();
     }
+    if (error)
+      std::rethrow_exception(error);
   }
   
 
@@ -413,7 +421,7 @@ namespace hs {
     for (auto content : contentOfGroup[dataGroupID]) {
       if (verbose)
         std::cout << " - #" << rank << " loading content " << content->toString() << std::endl << std::flush;
-      content->executeLoad(dataGroup, verbose);
+      loadContent(content, dataGroup, verbose);
     }
     if (verbose)
       std::cout << " - #" << rank << " done loading." << std::endl;

@@ -33,7 +33,9 @@ namespace hs {
   {
     if (severity == ANARI_SEVERITY_FATAL_ERROR) {
       fprintf(stderr, "[FATAL][%p] %s\n", source, message);
-      std::exit(1);
+      if (!HayMaker::keepRunning)
+        std::exit(1);
+      HayMaker::fatalError = message;
     } else if (severity == ANARI_SEVERITY_ERROR) {
       fprintf(stderr, "[ERROR][%p] %s\n", source, message);
     } else if (severity == ANARI_SEVERITY_WARNING) {
@@ -41,6 +43,10 @@ namespace hs {
     } else if (severity == ANARI_SEVERITY_PERFORMANCE_WARNING) {
       fprintf(stderr, "[PERF ][%p] %s\n", source, message);
     }
+    else {
+        fprintf(stderr, "[INFO ][%p] %s\n", source, message);
+    }
+
     // Ignore INFO/DEBUG messages
   }
 
@@ -76,7 +82,7 @@ namespace hs {
     model = anari::newObject<anari::World>(device);
     anari::commitParameters(device, model);
   
-    auto renderer = anari::newObject<anari::Renderer>(device, "default");
+    renderer = anari::newObject<anari::Renderer>(device, "default");
     
     anari::setParameter(device, renderer, "ambientRadiance",
                         global->base->ambientRadiance
@@ -95,15 +101,87 @@ namespace hs {
 #endif
     anari::commitParameters(device, renderer);
 
-    frame = anari::newObject<anari::Frame>(device);
-    anari::setParameter(device, frame, "world",    model);
-    anari::setParameter(device, frame, "renderer", renderer);
+    frame = global->shared->frames[mySlotIndex];
+    if (!frame)
+      frame = global->shared->frames[mySlotIndex]
+        = anari::newObject<anari::Frame>(device);
 
     this->camera = anari::newObject<anari::Camera>(device, "perspective");
 
+    useFrame();
+  }
+
+  void AnariBackend::Slot::useFrame()
+  {
+    anari::setParameter(device, frame, "world",    model);
+    anari::setParameter(device, frame, "renderer", renderer);
     anari::setParameter(device, frame, "camera",   camera);
     anari::commitParameters(device, frame);
-    
+    global->shared->slots[mySlotIndex] = this;
+  }
+
+  void AnariBackend::Global::makeCurrent()
+  {
+    for (auto slot : slots)
+      if (shared->slots[slot->mySlotIndex] != slot)
+        slot->useFrame();
+    Devices::current() = shared;
+  }
+
+  std::vector<std::shared_ptr<void>>
+  AnariBackend::Global::volumeDataFor(const LocalModel &next) const
+  {
+    std::vector<std::shared_ptr<void>> kept;
+    for (auto slot : slots)
+      for (auto &field : slot->fields)
+        for (auto &dg : next.dataGroups)
+          if (dg.hasVolume(field->data)) {
+            kept.push_back(field);
+            break;
+          }
+    return kept;
+  }
+
+  AnariBackend::Slot::~Slot()
+  {
+    anari::wait(device, frame);
+    if (global->shared->slots[mySlotIndex] == this) {
+      // no other scene is in the frame yet: it must not keep this one
+      global->shared->slots[mySlotIndex] = nullptr;
+      anari::unsetParameter(device, frame, "world");
+      anari::unsetParameter(device, frame, "renderer");
+      anari::unsetParameter(device, frame, "camera");
+      anari::commitParameters(device, frame);
+      try {
+        // (devices commit later; asking for a property makes them do it now)
+        anari::math::float3 bounds[2];
+        anariGetProperty(device, model, "bounds", ANARI_FLOAT32_BOX3,
+                         bounds, sizeof(bounds), ANARI_WAIT);
+      } catch (const std::exception &e) {
+        std::cerr << "#hanari: error in releasing a scene: " << e.what() << std::endl;
+      }
+    }
+    releaseHandle(camera);
+    releaseHandle(renderer);
+    releaseHandle(model);
+    releaseHandle(scalarMapper);
+  }
+
+  AnariBackend::Devices::~Devices()
+  {
+    for (int i=0;i<(int)frames.size();i++)
+      if (frames[i]) anari::release(devices[i], frames[i]);
+    // (the first one last: the others are tethered to it)
+    for (auto it = devices.rbegin(); it != devices.rend(); ++it)
+      anari::release(*it, *it);
+  }
+
+  std::shared_ptr<AnariBackend::Devices> &AnariBackend::Devices::current()
+  {
+    // (never destroyed: at the end of the program the library may be gone
+    // before its devices)
+    static std::shared_ptr<Devices> &devices = *new std::shared_ptr<Devices>;
+    return devices;
   }
 
   void AnariBackend::Slot::createColorMapper(const range1f &inputRange,
@@ -190,11 +268,28 @@ namespace hs {
       "barney"
 #endif
       ;
-    library = anari::loadLibrary(libname.c_str(), statusFunc);
     int numDataGroups = (int)base->localModel.size();
     int numGPUs = (int)base->gpuIDs.size();
     assert(numGPUs >= numDataGroups);
     assert(numGPUs % numDataGroups == 0);
+
+    std::string key = libname + " " + (envlib ? envlib : "");
+    for (auto gpuID : base->gpuIDs)
+      key += " " + std::to_string(gpuID);
+    for (auto &dg : base->localModel.dataGroups)
+      key += " dg" + std::to_string(dg.dataGroupID);
+    if (Devices::current() && Devices::current()->key == key) {
+      shared  = Devices::current();
+      devices = shared->devices;
+      return;
+    }
+    shared = std::make_shared<Devices>();
+    shared->key = key;
+    shared->library = anari::loadLibrary(libname.c_str(), statusFunc);
+    if (!shared->library)
+      throw std::runtime_error("could not load ANARI library '"+libname+"'");
+    anari::Library library = shared->library;
+
     /* create all N devices in one sweep, so they're properly tethered
        before we create anything else */
 
@@ -233,6 +328,10 @@ namespace hs {
         devices.push_back(device);
       }
     }    
+    shared->devices = devices;
+    shared->frames.resize(devices.size());
+    shared->slots.resize(devices.size());
+    Devices::current() = shared;
   }
 
   void AnariBackend::Global::resize(const vec2i &fbSize, uint32_t *hostRGBA)
@@ -477,7 +576,7 @@ namespace hs {
     anari::setParameter(device,sampler,"wrapMode1",wrapMode);
     anari::setParameter(device,sampler,"wrapMode2",wrapMode);
     anari::setParameter(device,sampler,"filterMode",filterMode);
-    anari::setParameter(device,sampler,"image",image);
+    anari::setAndReleaseParameter(device,sampler,"image",image);
     anari::commitParameters(device,sampler);
     return sampler;
   }
@@ -736,6 +835,8 @@ namespace hs {
        model,
        "instance",
        anari::newArray1D(device, instances.data(),instances.size()));
+    for (auto inst : instances)
+      anari::release(device, inst); // the array has them
     anari::commitParameters(device, model);
     
   }
@@ -862,8 +963,48 @@ namespace hs {
     anari::commitParameters(device,model);
   }
 
+  AnariBackend::Field::~Field()
+  {
+    anari::release(device, field);
+  }
+
+  anari::Volume AnariBackend::Slot::createOfKnownField(const std::shared_ptr<void> &data)
+  {
+    auto &known = global->shared->fields;
+    auto it = known.find({mySlotIndex,data.get()});
+    std::shared_ptr<Field> field;
+    if (it != known.end())
+      field = it->second.lock();
+    if (!field)
+      return 0;
+    fields.push_back(field);
+
+    auto volume = anari::newObject<anari::Volume>(device, "transferFunction1D");
+    anari::setParameter(device, volume, "value", field->field);
+    anari::commitParameters(device, volume);
+    return volume;
+  }
+
+  anari::Volume AnariBackend::Slot::createOfNewField(const std::shared_ptr<void> &data,
+                                                     anari::SpatialField spatialField)
+  {
+    auto field = std::make_shared<Field>();
+    field->devices = global->shared;
+    field->device = device;
+    field->field = spatialField;
+    field->data = data;
+    auto &known = global->shared->fields;
+    for (auto it = known.begin(); it != known.end();)
+      if (it->second.expired()) it = known.erase(it); else ++it;
+    known[{mySlotIndex,data.get()}] = field;
+    return createOfKnownField(data);
+  }
+
   anari::Volume AnariBackend::Slot::create(const StructuredVolume::SP &vol)
   {
+    if (auto known = createOfKnownField(vol))
+      return known;
+
     anari::math::int3 volumeDims = (const anari::math::int3&)vol->dims;
       
     auto field = anari::newObject<anari::SpatialField>(device, "structuredRegular");
@@ -881,7 +1022,7 @@ namespace hs {
          volumeDims.x, volumeDims.y, volumeDims.z);
     } else if (vol->texelFormat == "uint16_t") {
       std::cout << "volume with uint16s, converting to float" << std::endl;
-      static std::vector<float> volumeAsFloats(vol->rawData.size()/2);
+      std::vector<float> volumeAsFloats(vol->rawData.size()/2);
       for (size_t i=0;i<volumeAsFloats.size();i++)
         volumeAsFloats[i] = ((uint16_t*)vol->rawData.data())[i]
           * (1.f/((1<<16)-1));
@@ -894,11 +1035,7 @@ namespace hs {
         
     anari::commitParameters(device, field);
 
-    auto volume = anari::newObject<anari::Volume>(device, "transferFunction1D");
-    anari::setAndReleaseParameter(device, volume, "value", field);
-    anari::commitParameters(device, volume);
-
-    return volume;
+    return createOfNewField(vol,field);
   }
 
   anari::Volume AnariBackend::Slot::create(const TAMRVolume::SP &input)
@@ -912,6 +1049,8 @@ namespace hs {
   {
     auto mesh = meshAndDomain.first;
     assert(mesh);
+    if (auto known = createOfKnownField(mesh))
+      return known;
 
     auto field = anari::newObject<anari::SpatialField>(device, "unstructured");
 
@@ -970,11 +1109,7 @@ namespace hs {
 
     anari::commitParameters(device, field);
     
-    auto volume = anari::newObject<anari::Volume>(device, "transferFunction1D");
-    anari::setAndReleaseParameter(device, volume, "value", field);
-    anari::commitParameters(device, volume);
-
-    return volume;
+    return createOfNewField(mesh,field);
   }
 
   std::vector<anari::Surface>

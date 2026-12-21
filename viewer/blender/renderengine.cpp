@@ -1,19 +1,20 @@
-// ======================================================================== //
-// Copyright 2022-2022 Ingo Wald                                            //
-// Copyright 2022-2025 IT4Innovations, VSB - Technical University of Ostrava//
-//                                                                          //
-// Licensed under the Apache License, Version 2.0 (the "License");          //
-// you may not use this file except in compliance with the License.         //
-// You may obtain a copy of the License at                                  //
-//                                                                          //
-//     http://www.apache.org/licenses/LICENSE-2.0                           //
-//                                                                          //
-// Unless required by applicable law or agreed to in writing, software      //
-// distributed under the License is distributed on an "AS IS" BASIS,        //
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. //
-// See the License for the specific language governing permissions and      //
-// limitations under the License.                                           //
-// ======================================================================== //
+// #####################################################################################################################
+// # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
+// #
+// # This program is free software : you can redistribute it and/or modify
+// # it under the terms of the GNU General Public License as published by
+// # the Free Software Foundation, either version 3 of the License, or
+// # (at your option) any later version.
+// #
+// # This program is distributed in the hope that it will be useful,
+// # but WITHOUT ANY WARRANTY; without even the implied warranty of
+// # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+// # GNU General Public License for more details.
+// #
+// # You should have received a copy of the GNU General Public License
+// # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// #
+// #####################################################################################################################
 
 #include "renderengine_api.h"
 #include "renderengine_data.h"
@@ -21,14 +22,30 @@
 //#ifdef _WIN32
 //#	include <glad/glad.h>
 //#endif
-#include <epoxy/gl.h>
-
-#include <cuda_gl_interop.h>
-#include "renderengine_tcp.h"
-
-#if _WIN32
-#include <omp.h>
+#ifdef WITH_CLIENT_EPOXY
+#	include <epoxy/gl.h>
+#	if defined(WITH_CLIENT_GPUJPEG)
+#		if defined(__HIP_PLATFORM_AMD__)
+#			include <hip/hip_runtime.h>
+#			include <hip/hip_gl_interop.h>
+#		else
+#			include <cuda_gl_interop.h>
+#			include <cuda_runtime.h>
+#		endif
+#	endif
+#else
+#	if defined(WITH_CLIENT_GPUJPEG)
+#		if defined(__HIP_PLATFORM_AMD__)
+#			include <hip/hip_runtime.h>
+#		elif defined(GPUJPEG_USE_SYCL)
+			// SYCL backend - no runtime header needed here
+#		else
+#			include <cuda_runtime.h>
+#		endif
+#	endif
 #endif
+
+#include "renderengine_tcp.h"
 
 #include <iostream>
 #include <string.h>
@@ -36,11 +53,80 @@
 #include <stdlib.h>
 //#include <vector>
 
-#ifdef TCP_FLOAT
-#define PIX_SIZE sizeof(float)
+// Platform-specific timing includes
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
 #else
-#define PIX_SIZE sizeof(char)
+#include <time.h>
 #endif
+
+#include <chrono>
+#include <thread>
+
+#include <cstdint>
+#include <type_traits>
+
+static_assert(std::is_standard_layout_v<renderengine_cam>,
+	"renderengine_cam must be standard layout");
+
+static_assert(std::is_trivially_copyable_v<renderengine_cam>,
+	"renderengine_cam must be trivially copyable");
+
+static_assert(alignof(renderengine_cam) == 16,
+	"renderengine_cam must be 16-byte aligned");
+
+static_assert(sizeof(renderengine_cam) % 16 == 0,
+	"renderengine_cam size must be multiple of 16");
+
+static_assert(std::is_standard_layout_v<renderengine_data>,
+	"renderengine_data must be standard layout");
+
+static_assert(std::is_trivially_copyable_v<renderengine_data>,
+	"renderengine_data must be trivially copyable");
+
+static_assert(alignof(renderengine_data) == 16,
+	"renderengine_data must be 16-byte aligned");
+
+static_assert(sizeof(renderengine_data) % 16 == 0,
+	"renderengine_data size must be multiple of 16");
+
+static_assert(alignof(renderengine_data) == 16,
+	"renderengine_data must be 16-byte aligned");
+
+static_assert(std::is_standard_layout_v<BRaaSHPCDataState>,
+	"BRaaSHPCDataState must be standard layout");
+
+static_assert(std::is_trivially_copyable_v<BRaaSHPCDataState>,
+	"BRaaSHPCDataState must be trivially copyable");
+
+static_assert(alignof(BRaaSHPCDataState) == 16,
+	"BRaaSHPCDataState must be 16-byte aligned");
+
+static_assert(sizeof(BRaaSHPCDataState) % 16 == 0,
+	"BRaaSHPCDataState size must be multiple of 16");
+
+static_assert(alignof(BRaaSHPCDataState) == 16,
+	"BRaaSHPCDataState must be 16-byte aligned");
+
+
+#define TCP_PIX_SIZE_F32 sizeof(float)
+#define TCP_PIX_SIZE_U16 sizeof(unsigned short)
+#define TCP_PIX_SIZE_U8 sizeof(unsigned char)
+
+size_t PIX_SIZE = TCP_PIX_SIZE_U8;
+
+#ifdef WITH_CLIENT_GPUJPEG
+bool USE_GPUJPEG = true;
+#else
+bool USE_GPUJPEG = false;
+#endif
+
+#define CHECK_MAGIC_NUMBER(data) \
+	if ((data).magic_number != 999) { \
+		std::cerr << "Magic number mismatch! (" << __FILE__ << ":" << __LINE__ << ")" << std::endl; \
+	} \
 
 //////////////////////////
 
@@ -60,17 +146,21 @@ int setenv(const char* name, const char* value, int overwrite)
 
 TcpConnection tcpConnection;
 
-unsigned int g_width = 2;
-unsigned int g_height = 1;
+//unsigned int g_renderengine_data.width = 2;
+//unsigned int g_renderengine_data.height = 1;
 
 unsigned char* g_pixels_buf = NULL;
 void* g_pixels_buf_d = NULL;
 void* g_pixels_buf_recv_d = NULL;
+
+#ifdef WITH_CLIENT_EPOXY
 GLuint g_bufferId;   // ID of PBO
 GLuint g_textureId;  // ID of texture
+#endif
 
 renderengine_data g_renderengine_data;
-HsDataState g_hs_data_state;
+renderengine_data g_renderengine_data_recv;
+BRaaSHPCDataState g_hs_data_state;
 
 double g_previousTime[3] = { 0, 0, 0 };
 int g_frameCount[3] = { 0, 0, 0 };
@@ -88,10 +178,41 @@ int active_gpu = 1;
 float local_fps = 0;
 
 /////////////////////////
+// Platform-specific high-resolution timer
+static double get_current_time()
+{
 #ifdef _WIN32
+	// Windows: Use QueryPerformanceCounter
+	static LARGE_INTEGER frequency;
+	static bool initialized = false;
+	if (!initialized) {
+		QueryPerformanceFrequency(&frequency);
+		initialized = true;
+	}
+	LARGE_INTEGER counter;
+	QueryPerformanceCounter(&counter);
+	return (double)counter.QuadPart / (double)frequency.QuadPart;
+#elif defined(__APPLE__)
+	// macOS: Use mach_absolute_time
+	static mach_timebase_info_data_t timebase;
+	static bool initialized = false;
+	if (!initialized) {
+		mach_timebase_info(&timebase);
+		initialized = true;
+	}
+	uint64_t time = mach_absolute_time();
+	return (double)time * (double)timebase.numer / (double)timebase.denom / 1e9;
+#else
+	// Linux: Use clock_gettime with CLOCK_MONOTONIC
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
 void displayFPS(int type, int tot_samples = 0)
 {
-	double currentTime = omp_get_wtime();
+	double currentTime = get_current_time();
 	g_frameCount[type]++;
 
 	local_fps = (double)g_frameCount[type] / (currentTime - g_previousTime[type]);
@@ -108,28 +229,85 @@ void displayFPS(int type, int tot_samples = 0)
 				"FPS: %.2f, Total Samples: %d, Res: %d x %d",
 				local_fps,
 				tot_samples,
-				g_width,
-				g_height);
+				g_renderengine_data.width,
+				g_renderengine_data.height);
 			printf("%s\n", sTemp);
 		}
 		g_frameCount[type] = 0;
-		g_previousTime[type] = omp_get_wtime();
+		g_previousTime[type] = get_current_time();
 	}
 }
-#endif
 //////////////////////////
 void check_exit()
 {
 }
 
+#if defined(WITH_CLIENT_GPUJPEG)
+
+// GPU abstraction macros
+#if defined(__HIP_PLATFORM_AMD__)
+	#define gpuError_t hipError_t
+	#define gpuSuccess hipSuccess
+	#define gpuSetDevice hipSetDevice
+	#define gpuGetErrorName hipGetErrorName
+	#define gpuGetErrorString hipGetErrorString
+	#define gpuGLRegisterBufferObject hipGLRegisterBufferObject
+	#define gpuMalloc hipMalloc
+	#define gpuFree hipFree
+	#define gpuFreeHost hipHostFree
+	#define gpuHostAlloc hipHostMalloc
+	#define gpuHostAllocMapped hipHostMallocMapped
+	#define gpuMemcpy hipMemcpy
+	#define gpuMemcpyHostToDevice hipMemcpyHostToDevice
+	#define gpuMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#elif defined(GPUJPEG_USE_SYCL)
+	// For SYCL, use the gpujpeg device compatibility layer
+	// Forward declare the functions we need from gpujpeg
+	typedef int gpuError_t;
+	#define gpuSuccess 0
+	extern "C" {
+		gpuError_t gpuSetDevice(int device);
+		gpuError_t gpuMalloc(void** ptr, size_t size);
+		gpuError_t gpuFree(void* ptr);
+		gpuError_t gpuFreeHost(void* ptr);
+		gpuError_t gpuMallocHost(void** ptr, size_t size);
+		gpuError_t gpuMemcpy(void* dst, const void* src, size_t count, int kind);
+		const char* gpuGetErrorString(gpuError_t error);
+	}
+	// Define any missing macros for SYCL
+	#define gpuGetErrorName(err) "SYCL_ERROR"
+	#define gpuGLRegisterBufferObject(buffer) (0)
+	// Use gpuMallocHost as the equivalent of gpuHostAlloc for SYCL
+	#define gpuHostAlloc(ptr, size, flags) gpuMallocHost(ptr, size)
+	#define gpuHostAllocMapped 0
+	// Define memory copy kinds as constants (matching gpujpeg_device_compat.h enum values)
+	#define gpuMemcpyHostToDevice 1
+	#define gpuMemcpyDeviceToDevice 3
+#else
+	#define gpuError_t cudaError_t
+	#define gpuSuccess cudaSuccess
+	#define gpuSetDevice cudaSetDevice
+	#define gpuGetErrorName cudaGetErrorName
+	#define gpuGetErrorString cudaGetErrorString
+	#define gpuGLRegisterBufferObject cudaGLRegisterBufferObject
+	#define gpuMalloc cudaMalloc
+	#define gpuFree cudaFree
+	#define gpuFreeHost cudaFreeHost
+	#define gpuHostAlloc cudaHostAlloc
+	#define gpuHostAllocMapped cudaHostAllocMapped
+	#define gpuMemcpy cudaMemcpy
+	#define gpuMemcpyHostToDevice cudaMemcpyHostToDevice
+	#define gpuMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
+#endif
+
 #define cuda_assert(stmt) \
   { \
-    if (stmt != cudaSuccess) { \
+    if (stmt != gpuSuccess) { \
       char err[1024]; \
       sprintf(err, \
               "CUDA error: %s: %s in %s, line %d", \
-              cudaGetErrorName(stmt), \
-              cudaGetErrorString(stmt), \
+              gpuGetErrorName(stmt), \
+              gpuGetErrorString(stmt), \
               #stmt, \
               __LINE__); \
       std::string message(err); \
@@ -139,17 +317,17 @@ void check_exit()
   } \
   (void)0
 
-bool gpu_error_(cudaError_t result, const std::string& stmt)
+bool gpu_error_(gpuError_t result, const std::string& stmt)
 {
-	if (result == cudaSuccess)
+	if (result == gpuSuccess)
 		return false;
 
 	char err[1024];
 	sprintf(err,
 		"CUDA error at %s: %s: %s",
 		stmt.c_str(),
-		cudaGetErrorName(result),
-		cudaGetErrorString(result));
+		gpuGetErrorName(result),
+		gpuGetErrorString(result));
 	std::string message(err);
 	fprintf(stderr, "%s\n", message.c_str());
 	return true;
@@ -162,352 +340,431 @@ void gpu_error_message(const std::string& message)
 	fprintf(stderr, "%s\n", message.c_str());
 }
 
+//#else
+//#	define cuda_assert(stmt) ((void)0)
+//#   define gpu_error_(result, stmt) false
+#endif
+
 void cuda_set_device()
 {
-	cuda_assert(cudaSetDevice(0));
-}
-
-void setup_texture()
-{
-	GLuint pboIds[1];      // IDs of PBO
-	GLuint textureIds[1];  // ID of texture
-
-	glGenTextures(1, textureIds);
-	g_textureId = textureIds[0];
-
-	glBindTexture(GL_TEXTURE_2D, g_textureId);
-	//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-	//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-
-	//glTexImage2D(GL_TEXTURE_2D,
-	//	0,
-	//	GL_RGBA8,
-	//	g_width,
-	//	g_height,
-	//	0,
-	//	GL_RGBA,
-	//	GL_UNSIGNED_BYTE,
-	//	NULL);
-
-	glTexImage2D(GL_TEXTURE_2D,
-		0,
-		GL_RGBA,
-		g_width,
-		g_height,
-		0,
-		GL_RGBA,
-#ifdef TCP_FLOAT
-		GL_FLOAT,
-#else
-		GL_UNSIGNED_BYTE,
+#if defined(WITH_CLIENT_GPUJPEG)
+	cuda_assert(gpuSetDevice(0));
 #endif
-		NULL);
-
-	glBindTexture(GL_TEXTURE_2D, 0);
-
-	glGenBuffers(1, pboIds);
-	g_bufferId = pboIds[0];
-
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
-
-	glBufferData(GL_PIXEL_UNPACK_BUFFER,
-		(size_t)g_width * g_height * 4 * PIX_SIZE,
-		0,
-		GL_DYNAMIC_COPY);
-
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-	cuda_set_device();
-	cuda_assert(cudaGLRegisterBufferObject(g_bufferId));
-	//cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
-	cuda_assert(cudaMalloc(&g_pixels_buf_recv_d, (size_t)g_width * g_height * 4 * PIX_SIZE));	
 }
 
-void free_texture()
+void setup_texture(bool use_gl)
 {
 	cuda_set_device();
+
+#ifdef WITH_CLIENT_EPOXY
+	if (use_gl) {
+		GLuint pboIds[1];      // IDs of PBO
+		GLuint textureIds[1];  // ID of texture
+
+		glGenTextures(1, textureIds);
+		g_textureId = textureIds[0];
+
+		glBindTexture(GL_TEXTURE_2D, g_textureId);
+		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+		//glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+		//glTexImage2D(GL_TEXTURE_2D,
+		//	0,
+		//	GL_RGBA8,
+		//	g_renderengine_data.width,
+		//	g_renderengine_data.height,
+		//	0,
+		//	GL_RGBA,
+		//	GL_UNSIGNED_BYTE,
+		//	NULL);
+
+//		glTexImage2D(GL_TEXTURE_2D,
+//			0,
+//
+//#ifdef TCP_PIX_SIZE_F32
+//			GL_RGBA,
+//#elif defined(TCP_PIX_SIZE_U16)
+//			GL_RGBA16F,
+//#else //TCP_PIX_SIZE_U8
+//			GL_RGBA,
+//#endif
+//
+//			g_renderengine_data.width,
+//			g_renderengine_data.height,
+//			0,
+//			GL_RGBA,
+//#ifdef TCP_PIX_SIZE_F32
+//			GL_FLOAT,
+//#elif defined(TCP_PIX_SIZE_U16)
+//			GL_HALF_FLOAT,
+//#else //TCP_PIX_SIZE_U8
+//			GL_UNSIGNED_BYTE,
+//#endif
+//			NULL);
+		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+			glTexImage2D(GL_TEXTURE_2D,
+				0,
+				GL_RGBA,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				0,
+				GL_RGBA,
+				GL_FLOAT,
+				NULL);
+		}
+		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+			glTexImage2D(GL_TEXTURE_2D,
+				0,
+				GL_RGBA16F,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				0,
+				GL_RGBA,
+				GL_HALF_FLOAT,
+				NULL);
+		}
+		else { // TCP_PIX_SIZE_U8
+			glTexImage2D(GL_TEXTURE_2D,
+				0,
+				GL_RGBA,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				0,
+				GL_RGBA,
+				GL_UNSIGNED_BYTE,
+				NULL);
+		}
+
+		glBindTexture(GL_TEXTURE_2D, 0);
+
+		glGenBuffers(1, pboIds);
+		g_bufferId = pboIds[0];
+
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+
+		glBufferData(GL_PIXEL_UNPACK_BUFFER,
+			(size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
+			0,
+			GL_DYNAMIC_COPY);
+
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(gpuGLRegisterBufferObject(g_bufferId));
+#endif
+		//cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
+	}
+#endif
+
+#if defined(WITH_CLIENT_GPUJPEG)
+	cuda_assert(gpuMalloc(&g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE));	
+	printf("Setup texture %d x %d, Pointer: %zu (Size: %zu)\n", g_renderengine_data.width, g_renderengine_data.height, (size_t)g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE);
+#endif
+}
+
+void free_texture(bool use_gl)
+{
+	cuda_set_device();
+
+#ifdef WITH_CLIENT_EPOXY
 	//cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
-	cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
 
-	cuda_assert(cudaFree(g_pixels_buf_recv_d));
+	if (use_gl) {
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(cudaGLUnregisterBufferObject(g_bufferId));
+#endif
+	}
+#endif
 
-	glDeleteFramebuffers(1, &g_bufferId);
-	glDeleteTextures(1, &g_textureId);
+#if defined(WITH_CLIENT_GPUJPEG)
+	printf("Free texture Pointer: %zu\n", (size_t)g_pixels_buf_recv_d);
+	cuda_assert(gpuFree(g_pixels_buf_recv_d));
+#endif	
+
+#ifdef WITH_CLIENT_EPOXY
+	if (use_gl) {
+		glDeleteFramebuffers(1, &g_bufferId);
+		glDeleteTextures(1, &g_textureId);
+	}
+#endif
 }
 
-void to_ortho()
+void to_ortho(bool use_gl)
 {
-	// set viewport to be the entire window
-	glViewport(0, 0, (GLsizei)g_width, (GLsizei)g_height);
+#ifdef WITH_CLIENT_EPOXY
+	if (use_gl) {
+		// set viewport to be the entire window
+		glViewport(0, 0, (GLsizei)g_renderengine_data.width, (GLsizei)g_renderengine_data.height);
 
-	// set orthographic viewing frustum
-	glMatrixMode(GL_PROJECTION);
-	glLoadIdentity();
+		// set orthographic viewing frustum
+		glMatrixMode(GL_PROJECTION);
+		glLoadIdentity();
 
-	glOrtho(0, 1, 0, 1, -1, 1);
+		glOrtho(0, 1, 0, 1, -1, 1);
 
-	//glOrtho(0, 0.5, 0, 1, -1, 1);
-	//glOrtho(0.5, 1, 0, 1, -1, 1);
+		//glOrtho(0, 0.5, 0, 1, -1, 1);
+		//glOrtho(0.5, 1, 0, 1, -1, 1);
 
-	// switch to modelview matrix in order to set scene
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
+		// switch to modelview matrix in order to set scene
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+	}
+#endif
 }
 
-#if 0
-void draw_texture()
-{
-	//glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-
-	// bind the texture and PBO
-	glBindTexture(GL_TEXTURE_2D, g_textureId);
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
-
-	// copy pixels from PBO to texture object
-	// use offset instead of pointer.
-	glTexSubImage2D(GL_TEXTURE_2D,
-		0,
-		0,
-		0,
-		g_width,
-		g_height,
-		GL_RGBA,
-		GL_UNSIGNED_BYTE,
-		0);
-
-	//// draw
-	//to_ortho();
-	//
-
- // // draw a point with texture
-	//glBindTexture(GL_TEXTURE_2D, g_textureId);
-	//glBegin(GL_QUADS);
-
-	//glTexCoord2d(0.0, 0.0);
-	//glVertex2d(0.0, 0.0);
-	//glTexCoord2d(1.0, 0.0);
-	//glVertex2d(1, 0.0);
-	//glTexCoord2d(1.0, 1.0);
-	//glVertex2d(1, 1);
-	//glTexCoord2d(0.0, 1.0);
-	//glVertex2d(0.0, 1);
-
-	//glEnd();	
-
-	//// unbind texture
-	//glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-	//glBindTexture(GL_TEXTURE_2D, 0);
-
-	int x = 0;
-	int y = 0;
-	int width = g_width;
-	int height = g_height;
-
-	//def _draw_texture(texture_id, x, y, width, height) :
-
-	//	# Getting shader program
-	//	shader_program = bgl.Buffer(bgl.GL_INT, 1)
-	//	bgl.glGetIntegerv(bgl.GL_CURRENT_PROGRAM, shader_program)
-	GLint shaderProgram[1];
-	glGetIntegerv(GL_CURRENT_PROGRAM, shaderProgram);
-
-	//	# Generate vertex array
-	//	vertex_array = bgl.Buffer(bgl.GL_INT, 1)
-	//	bgl.glGenVertexArrays(1, vertex_array)
-	GLuint vertexArray[1];
-	glGenVertexArrays(1, vertexArray);
-
-	//	texturecoord_location = bgl.glGetAttribLocation(
-	//		shader_program[0], "texCoord")
-	//	position_location = bgl.glGetAttribLocation(shader_program[0], "pos")
-
-	GLint textureCoordLocation = glGetAttribLocation(shaderProgram[0], "texCoord");
-	GLint positionLocation = glGetAttribLocation(shaderProgram[0], "pos");
-
-	//# Generate geometry buffers for drawing textured quad
-	//	position = [x, y, x + width, y, x + width, y + height, x, y + height]
-	//	position = bgl.Buffer(bgl.GL_FLOAT, len(position), position)
-	//	texcoord = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
-	//	texcoord = bgl.Buffer(bgl.GL_FLOAT, len(texcoord), texcoord)
-
-	float positions[8] = { x, y, x + width, y, x + width, y + height, x, y + height };
-	float texCoords[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
-
-	//	vertex_buffer = bgl.Buffer(bgl.GL_INT, 2)
-	//	bgl.glGenBuffers(2, vertex_buffer)
-	GLuint vertex_buffer[2];
-	glGenBuffers(2, vertex_buffer);
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, vertex_buffer[0])
-	//	bgl.glBufferData(bgl.GL_ARRAY_BUFFER, 32, position, bgl.GL_STATIC_DRAW)
-
-	glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer[0]);
-	glBufferData(GL_ARRAY_BUFFER, 32, positions, GL_STATIC_DRAW);
-
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, vertex_buffer[1])
-	//	bgl.glBufferData(bgl.GL_ARRAY_BUFFER, 32, texcoord, bgl.GL_STATIC_DRAW)
-
-	glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer[1]);
-	glBufferData(GL_ARRAY_BUFFER, 32, texCoords, GL_STATIC_DRAW);
-
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, 0)
-	glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-	//	# DRAWING
-	//	bgl.glActiveTexture(bgl.GL_TEXTURE0)
-	glActiveTexture(GL_TEXTURE0);
-	//	bgl.glBindTexture(bgl.GL_TEXTURE_2D, texture_id)	
-	glBindTexture(GL_TEXTURE_2D, g_textureId);
-
-	//	bgl.glBindVertexArray(vertex_array[0])
-	glBindVertexArray(vertexArray[0]);
-
-	//	bgl.glEnableVertexAttribArray(texturecoord_location)
-	glEnableVertexAttribArray(textureCoordLocation);
-
-	//	bgl.glEnableVertexAttribArray(position_location)
-	glEnableVertexAttribArray(positionLocation);
-
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, vertex_buffer[0])
-	glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer[0]);
-	//	bgl.glVertexAttribPointer(
-	//		position_location, 2, bgl.GL_FLOAT, bgl.GL_FALSE, 0, None)
-	glVertexAttribPointer(positionLocation, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, vertex_buffer[1])
-	glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer[1]);
-	//	bgl.glVertexAttribPointer(
-	//		texturecoord_location, 2, bgl.GL_FLOAT, bgl.GL_FALSE, 0, None)
-	glVertexAttribPointer(textureCoordLocation, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-	//	bgl.glBindBuffer(bgl.GL_ARRAY_BUFFER, 0)
-	glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-	//	bgl.glDrawArrays(bgl.GL_TRIANGLE_FAN, 0, 4)
-	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-
-	//	bgl.glBindVertexArray(0)
-	glBindVertexArray(0);
-	//	bgl.glBindTexture(bgl.GL_TEXTURE_2D, 0)		
-	glBindTexture(GL_TEXTURE_2D, 0);
-
-	glDisableVertexAttribArray(positionLocation);
-	glDisableVertexAttribArray(textureCoordLocation);
-
-	//	# DELETING
-	//	bgl.glDeleteBuffers(2, vertex_buffer)
-	//	bgl.glDeleteVertexArrays(1, vertex_array)
-
-	glDeleteBuffers(2, vertex_buffer);
-	glDeleteVertexArrays(1, vertexArray);
-}
-#else
-void draw_texture()
+void draw_texture_internal(bool use_gl)
 {
 	cuda_set_device();
-	cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
-	cuda_assert(cudaMemcpy(g_pixels_buf_d, g_pixels_buf_recv_d, (size_t)g_width * g_height * 4 * PIX_SIZE,
-		cudaMemcpyDeviceToDevice));
-	cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
-
-	//download texture from pbo
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
-	glBindTexture(GL_TEXTURE_2D, g_textureId);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_width, g_height, GL_RGBA, 
-#ifdef TCP_FLOAT
-		GL_FLOAT,
+#ifdef WITH_CLIENT_EPOXY
+	if (use_gl) {
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(cudaGLMapBufferObject((void**)&g_pixels_buf_d, g_bufferId));
+		cuda_assert(cudaMemcpy(g_pixels_buf_d, g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
+			cudaMemcpyDeviceToDevice));
+		cuda_assert(cudaGLUnmapBufferObject(g_bufferId));
 #else
-		GL_UNSIGNED_BYTE,
+		// Without CUDA, copy from CPU buffer to PBO using OpenGL
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+		glBufferSubData(GL_PIXEL_UNPACK_BUFFER,
+			0,
+			(size_t)g_renderengine_data.width * g_renderengine_data.height * 4 * PIX_SIZE,
+			g_pixels_buf);
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 #endif
-		NULL);
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, g_textureId);
-	//glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
-	////glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		//download texture from pbo
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+		glBindTexture(GL_TEXTURE_2D, g_textureId);
+//		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_renderengine_data.width, g_renderengine_data.height,
+//			GL_RGBA,
+//
+//#ifdef TCP_PIX_SIZE_F32
+//			GL_FLOAT,
+//#elif defined(TCP_PIX_SIZE_U16)
+//			GL_HALF_FLOAT,
+//#else //TCP_PIX_SIZE_U8
+//			GL_UNSIGNED_BYTE,
+//#endif
+//
+//			NULL);
+		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+			glTexSubImage2D(GL_TEXTURE_2D,
+				0,
+				0,
+				0,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				GL_RGBA,
+				GL_FLOAT,
+				NULL);
+		}
+		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+			glTexSubImage2D(GL_TEXTURE_2D,
+				0,
+				0,
+				0,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				GL_RGBA,
+				GL_HALF_FLOAT,
+				NULL);
+		}
+		else { // TCP_PIX_SIZE_U8
+			glTexSubImage2D(GL_TEXTURE_2D,
+				0,
+				0,
+				0,
+				g_renderengine_data.width,
+				g_renderengine_data.height,
+				GL_RGBA,
+				GL_UNSIGNED_BYTE,
+				NULL);
+		}
 
-	//return;
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-	////glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, g_textureId);
+		//glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+		////glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-	//// bind the texture and PBO
-	//glBindTexture(GL_TEXTURE_2D, g_textureId);
-	//glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+		//return;
 
-	//// copy pixels from PBO to texture object
-	//// use offset instead of pointer.
-	//glTexSubImage2D(GL_TEXTURE_2D,
-	//	0,
-	//	0,
-	//	0,
-	//	g_width,
-	//	g_height,
-	//	GL_RGBA,
-	//	GL_UNSIGNED_BYTE,
-	//	0);
+		////glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
-	//glBindBuffer(GL_ARRAY_BUFFER, 0);
-	//glBindTexture(GL_TEXTURE_2D, 0);
+		//// bind the texture and PBO
+		//glBindTexture(GL_TEXTURE_2D, g_textureId);
+		//glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_bufferId);
+
+		//// copy pixels from PBO to texture object
+		//// use offset instead of pointer.
+		//glTexSubImage2D(GL_TEXTURE_2D,
+		//	0,
+		//	0,
+		//	0,
+		//	g_renderengine_data.width,
+		//	g_renderengine_data.height,
+		//	GL_RGBA,
+		//	GL_UNSIGNED_BYTE,
+		//	0);
+
+		//glBindBuffer(GL_ARRAY_BUFFER, 0);
+		//glBindTexture(GL_TEXTURE_2D, 0);
+	}
+#endif
 }
-#endif
-//////////////////////////
 
-void resize(int width, int height)
+void draw_texture() {
+	draw_texture_internal(true);
+}
+
+//////////////////////////
+void set_frame(int frame)
 {
-	if (width == g_width && height == g_height && g_pixels_buf)
+	g_renderengine_data.frame = frame;
+}
+
+void set_resolution(int width, int height)
+{
+	g_renderengine_data.width = width;
+	g_renderengine_data.height = height;
+}
+
+void resize_internal(int width, int height, bool use_gl)
+{
+	if (width == g_renderengine_data.width && height == g_renderengine_data.height && g_pixels_buf)
 		return;
 
 	cuda_set_device();
 
 	if (g_pixels_buf)
 	{		
-		free_texture();
-		cuda_assert(cudaFreeHost(g_pixels_buf));
+		free_texture(use_gl);
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(gpuFreeHost(g_pixels_buf));
+#else
+		free(g_pixels_buf);
+#endif
 	}
 
-	g_width = width;
-	g_height = height;
+	g_renderengine_data.width = width;
+	g_renderengine_data.height = height;
 
-	cuda_assert(cudaHostAlloc((void**)&g_pixels_buf, (size_t)width * height * sizeof(char) * 4, cudaHostAllocMapped));
+#if defined(WITH_CLIENT_GPUJPEG)
+	cuda_assert(gpuHostAlloc((void**)&g_pixels_buf, (size_t)width * height * PIX_SIZE * 4, gpuHostAllocMapped));
+#else
+	g_pixels_buf = (unsigned char*)malloc((size_t)width * height * PIX_SIZE * 4);
+#endif
 
-	int* size = (int*)&g_renderengine_data.width;
-	size[0] = width;
-	size[1] = height;
+	//int* size = (int*)&g_renderengine_data.width;
+	//g_renderengine_data.width = width;
+	//g_renderengine_data.height = height;
+	setup_texture(use_gl);
+}
 
-	setup_texture();
+void resize(int width, int height)
+{
+	resize_internal(width, height, true);
 }
 
 int recv_pixels_data()
 {  
 	cuda_set_device();
 
-#ifdef WITH_CLIENT_GPUJPEG
-	tcpConnection.recv_gpujpeg(
-		(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_width, g_height);
-#else
-	tcpConnection.recv_data_data((char*)g_pixels_buf,
-		g_width * g_height * sizeof(char) * 4 /*, false*/);
+	if (USE_GPUJPEG) {
+		//#ifdef TCP_PIX_SIZE_F32
+		//	int format = 2;
+		//#elif defined(TCP_PIX_SIZE_U16)
+		//	int format = 1;
+		//#else //TCP_PIX_SIZE_U8
+		int format = 8;
+		//#endif
+		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+			format = 32;
+		}
+		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+			format = 16;
+		}
+		else { //TCP_PIX_SIZE_U8
+			format = 8;
+		}
 
-	cuda_assert(cudaMemcpy(g_pixels_buf_d,
-		g_pixels_buf,
-		g_width * g_height * sizeof(char) * 4,
-		cudaMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+		tcpConnection.recv_gpujpeg(
+			(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_renderengine_data.width, g_renderengine_data.height, format);
+	}
+	else {
+		tcpConnection.recv_data_data((char*)g_pixels_buf,
+			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
 
-	//current_samples = ((int*)g_pixels_buf)[0];
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(gpuMemcpy(g_pixels_buf_recv_d, //g_pixels_buf_d,
+			g_pixels_buf,
+			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4,
+			gpuMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
 #endif
 
-	tcpConnection.recv_data_data((char*)&g_hs_data_state, sizeof(HsDataState));
+		//current_samples = ((int*)g_pixels_buf)[0];
+	}
 
-#ifdef _WIN32
+	tcpConnection.recv_data_data((char*)&g_hs_data_state, sizeof(BRaaSHPCDataState));
+
+//#ifdef _WIN32
 	displayFPS(1, get_current_samples());
-#endif	
+//#endif	
+
+	return 0;
+}
+
+int send_pixels_data()
+{  
+	cuda_set_device();
+
+	if (USE_GPUJPEG) {
+
+		//#ifdef TCP_PIX_SIZE_F32
+		//	int format = 2;
+		//#elif defined(TCP_PIX_SIZE_U16)
+		//	int format = 1;
+		//#else //TCP_PIX_SIZE_U8
+		int format = 8;
+		//#endif
+		if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+			int format = 32;
+		}
+		else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+			int format = 16;
+		}
+		else { //TCP_PIX_SIZE_U8
+			int format = 8;
+		}
+
+		tcpConnection.send_gpujpeg(
+			(char*)g_pixels_buf_recv_d, (char*)g_pixels_buf, g_renderengine_data.width, g_renderengine_data.height, format);
+	}
+	else {
+		//cuda_assert(cudaMemcpy(g_pixels_buf_recv_d, //g_pixels_buf_d,
+		//	g_pixels_buf,
+		//	g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4,
+		//	cudaMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+
+		tcpConnection.send_data_data((char*)g_pixels_buf,
+			g_renderengine_data.width * g_renderengine_data.height * PIX_SIZE * 4 /*, false*/);
+
+		//current_samples = ((int*)g_pixels_buf)[0];
+	}
+
+	tcpConnection.send_data_data((char*)&g_hs_data_state, sizeof(BRaaSHPCDataState));
+
+//#ifdef _WIN32
+	displayFPS(1, get_current_samples());
+//#endif	
 
 	return 0;
 }
@@ -519,6 +776,29 @@ int send_cam_data()
 	return 0;
 }
 
+int recv_cam_data()
+{
+	//int width_old = g_renderengine_data.width;
+	//int height_old = g_renderengine_data.height;
+
+	//tcpConnection.recv_data_data((char*)&g_renderengine_data, sizeof(renderengine_data));
+	tcpConnection.recv_data_data((char*)&g_renderengine_data_recv, sizeof(renderengine_data));
+	CHECK_MAGIC_NUMBER(g_renderengine_data_recv);
+
+	int width = g_renderengine_data_recv.width;
+	int height = g_renderengine_data_recv.height;
+
+	//g_renderengine_data.width = width_old;
+	//g_renderengine_data.height = height_old;
+
+	resize_internal(width, height, false);
+
+	int compare = memcmp((char*)&g_renderengine_data, (char*)&g_renderengine_data_recv, sizeof(renderengine_data));
+	memcpy((char*)&g_renderengine_data, (char*)&g_renderengine_data_recv, sizeof(renderengine_data));
+
+	return compare;
+}
+
 void reset()
 {
 	renderengine_data rd;
@@ -527,30 +807,26 @@ void reset()
 	tcpConnection.send_data_data((char*)&rd, sizeof(renderengine_data));
 }
 
-void send_haystack_data_render(void* colorMap, int colorMapSize, void* domain, void* baseDensity)
+void send_braas_hpc_renderengine_data_render(const char* data, int size)
 {
-	//struct HsDataRender {
-	//	vec4f colorMap[128];
-	//	float domain[2];
-	//	float baseDensity;
-	//};
-	HsDataRender hsDataRender;
-
-	memcpy(hsDataRender.colorMap, (char*)colorMap, colorMapSize * sizeof(float) * 4);
-	memcpy(hsDataRender.domain, (char*)domain, sizeof(float) * 2);
-	hsDataRender.baseDensity = ((float*)baseDensity)[0];
-
-	tcpConnection.send_data_data((char*)&hsDataRender, sizeof(HsDataRender));
+	tcpConnection.send_data_data((char*)&size, sizeof(int));
+	if(size > 0)
+		tcpConnection.send_data_data((char*)data, size);
 }
 
-//void haystack_init(const char* server,
+void recv_braas_hpc_renderengine_data(const char* data, int size)
+{
+	tcpConnection.recv_data_data((char*)data, size);
+}
+
+//void braas_hpc_renderengine_init(const char* server,
 //	int port_cam,
 //	int port_data)
 //{
 //	init_sockets_cam(server, port_cam, port_data);
 //}
 
-void get_haystack_range(
+void get_braas_hpc_renderengine_range(
 	void* world_bounds_spatial_lower,
 	void* world_bounds_spatial_upper,
 	void* scalars_range)
@@ -560,9 +836,69 @@ void get_haystack_range(
 	memcpy((char*)scalars_range, g_hs_data_state.scalars_range, sizeof(float) * 2);
 }
 
+void set_braas_hpc_renderengine_range(
+	void* world_bounds_spatial_lower,
+	void* world_bounds_spatial_upper,
+	void* scalars_range,
+	int samples,
+	float fps
+	)
+{
+	memcpy(g_hs_data_state.world_bounds_spatial_lower, (char*)world_bounds_spatial_lower, sizeof(float) * 3);
+	memcpy(g_hs_data_state.world_bounds_spatial_upper, (char*)world_bounds_spatial_upper, sizeof(float) * 3);
+	memcpy(g_hs_data_state.scalars_range, (char*)scalars_range, sizeof(float) * 2);
+	g_hs_data_state.samples = samples;
+	g_hs_data_state.fps = fps;
+}
+
 void set_timestep(int timestep)
 {
 	tcpConnection.set_port_offset(timestep);
+}
+
+int get_pixsize()
+{
+	if (PIX_SIZE == TCP_PIX_SIZE_F32) {
+		return 32;
+	}
+	else if (PIX_SIZE == TCP_PIX_SIZE_U16) {
+		return 16;
+	}
+	else { // TCP_PIX_SIZE_U8
+		return 8;
+	}	
+}
+
+void set_pixsize(int ps)
+{
+	if (ps == 8) {
+		PIX_SIZE = TCP_PIX_SIZE_U8;
+	}
+	else if (ps == 32) {
+		PIX_SIZE = TCP_PIX_SIZE_F32;
+	}
+	else if (ps == 16) {
+		PIX_SIZE = TCP_PIX_SIZE_U16;
+	}
+	else {
+		printf("set_pixsize: Unsupported pixel size %d, using 8 bits\n", ps);
+		PIX_SIZE = TCP_PIX_SIZE_U8;
+	}
+}
+
+int is_gpujpeg() {
+	return USE_GPUJPEG ? 1 : 0;
+}
+
+int enable_gpujpeg(int enabled)
+{
+#ifdef WITH_CLIENT_GPUJPEG
+	USE_GPUJPEG = (enabled != 0);
+	return 0;
+#else
+	printf("enable_gpujpeg: Not compiled with GPUJPEG support\n");
+	return -1;
+#endif
 }
 
 void client_init(const char* server,
@@ -584,15 +920,62 @@ void client_init(const char* server,
 	//g_renderengine_data.step_samples = step_samples;
 	//strcpy(g_renderengine_data.filename, filename);
 
-	tcpConnection.init_sockets_data(server, port, false);
+	//for (int i = 0; i < 3; i++)
+	{
+		tcpConnection.init_sockets_data(server, port, false);
+
+		//std::this_thread::sleep_for(std::chrono::seconds(1));
+
+		////ping server
+		//char ping = 9;
+		//tcpConnection.recv_data_data((char*)&ping, sizeof(ping), ping);
+		////if(ping == 9 && !tcpConnection.is_error())
+		////	break;
+
+		////client_close_connection();
+	}
+
 	//gladLoadGL();
+	
+	//memset(&g_renderengine_data, 0, sizeof(renderengine_data));
+	//memset(&g_hs_data_state, 0, sizeof(BRaaSHPCDataState));
 
-	memset(&g_hs_data_state, 0, sizeof(HsDataState));
+	resize_internal(w, h, true);
+}
 
-	resize(w, h);
+void server_init(const char* server,
+	int port,
+	int w,
+	int h)
+{
+	//for (int i = 0; i < 3; i++)
+	{
+		tcpConnection.init_sockets_data(server, port, true);
+
+		//std::this_thread::sleep_for(std::chrono::seconds(1));
+
+		////ping server
+		//char ping = 9;
+		//tcpConnection.send_data_data((char*)&ping, sizeof(ping), ping);
+		////if (ping == 9 && !tcpConnection.is_error())
+		////	break;
+
+		////server_close_connection();
+	}
+
+	//memset(&g_renderengine_data, 0, sizeof(renderengine_data));
+	//memset(&g_hs_data_state, 0, sizeof(BRaaSHPCDataState));
+
+	resize_internal(w, h, false);
 }
 
 void client_close_connection()
+{
+	tcpConnection.client_close();
+	tcpConnection.server_close();
+}
+
+void server_close_connection()
 {
 	tcpConnection.client_close();
 	tcpConnection.server_close();
@@ -633,6 +1016,40 @@ void set_camera(void* view_martix,
 	g_renderengine_data.cam.view_perspective = view_perspective;
 }
 
+void get_camera(void* view_martix,
+	float* lens,
+	float* nearclip,
+	float* farclip,
+	float* sensor_width,
+	float* sensor_height,
+	int* sensor_fit,
+	float* view_camera_zoom,
+	float* view_camera_offset0,
+	float* view_camera_offset1,
+	int* use_view_camera,
+	float* shift_x,
+	float* shift_y,
+	int* view_perspective)
+{
+	memcpy(
+		(char*)view_martix, g_renderengine_data.cam.transform_inverse_view_matrix, sizeof(float) * 12);
+
+	*lens = g_renderengine_data.cam.lens;
+	*nearclip = g_renderengine_data.cam.clip_start;
+	*farclip = g_renderengine_data.cam.clip_end;
+
+	*sensor_width = g_renderengine_data.cam.sensor_width;
+	*sensor_height = g_renderengine_data.cam.sensor_height;
+	*sensor_fit = g_renderengine_data.cam.sensor_fit;
+	*view_camera_zoom = g_renderengine_data.cam.view_camera_zoom;
+	*view_camera_offset0 = g_renderengine_data.cam.view_camera_offset[0];
+	*view_camera_offset1 = g_renderengine_data.cam.view_camera_offset[1];
+	*use_view_camera = g_renderengine_data.cam.use_view_camera;
+	*shift_x = g_renderengine_data.cam.shift_x;
+	*shift_y = g_renderengine_data.cam.shift_y;
+	*view_perspective = g_renderengine_data.cam.view_perspective;
+}
+
 //int get_samples()
 //{
 //	int* samples = (int*)&g_renderengine_data.step_samples;
@@ -656,15 +1073,64 @@ float get_local_fps()
 
 void get_pixels(void* pixels)
 {
-	size_t pix_type_size = sizeof(char) * 4; // sizeof(char) * 4;
-	memcpy(pixels, (char*)g_pixels_buf, g_width * g_height * pix_type_size);
+	size_t pix_type_size = PIX_SIZE * 4; // sizeof(char) * 4;
+	memcpy(pixels, (char*)g_pixels_buf, g_renderengine_data.width * g_renderengine_data.height * pix_type_size);
+}
+
+void set_pixels(void* pixels, bool device)
+{
+	cuda_set_device();
+
+	size_t pix_type_size = PIX_SIZE * 4; // sizeof(char) * 4;
+
+	if (device) {
+		//printf("Set pixels device to device Pointer: %lld -> %lld (Size: %lld)\n", (size_t)pixels, (size_t)g_pixels_buf_recv_d, (size_t)g_renderengine_data.width * g_renderengine_data.height * pix_type_size);
+#if defined(WITH_CLIENT_GPUJPEG)
+		cuda_assert(gpuMemcpy(
+			g_pixels_buf_recv_d,
+			pixels,
+			(size_t)g_renderengine_data.width * g_renderengine_data.height * pix_type_size,
+			gpuMemcpyDeviceToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+#endif
+	}
+	else {
+		if (USE_GPUJPEG) {
+#if defined(WITH_CLIENT_GPUJPEG)
+			cuda_assert(gpuMemcpy(
+				g_pixels_buf_recv_d,
+				pixels,
+				(size_t)g_renderengine_data.width * g_renderengine_data.height * pix_type_size,
+				gpuMemcpyHostToDevice));  // cudaMemcpyDefault gpuMemcpyHostToDevice
+#endif
+		}
+		else {
+			memcpy((char*)g_pixels_buf, pixels, g_renderengine_data.width * g_renderengine_data.height * pix_type_size);
+		}
+	}
+}
+
+unsigned long long int get_gpu_buffer() {
+	return (unsigned long long int)g_pixels_buf_recv_d;
 }
 
 int get_texture_id()
 {
+#ifdef WITH_CLIENT_EPOXY
 	return g_textureId;
+#else
+	return -1;
+#endif
 }
 
 int com_error() {
 	return tcpConnection.is_error();
 }
+
+int get_width() {
+	return g_renderengine_data.width;
+}
+
+int get_height() {
+	return g_renderengine_data.height;
+}
+

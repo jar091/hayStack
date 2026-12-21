@@ -28,8 +28,12 @@ namespace hs {
     // float   baseDensity = 1.f;
     static const size_t xfFileFormatMagic = 0x1235abc000;
     std::ifstream in(fileName.c_str(),std::ios::binary);
-    size_t magic;
+    if (!in.good())
+      throw std::runtime_error("cannot read transfer function '"+fileName+"'");
+    size_t magic = 0;
     in.read((char*)&magic,sizeof(xfFileFormatMagic));
+    if (magic != xfFileFormatMagic)
+      throw std::runtime_error("'"+fileName+"' is not a transfer function (.xf) file");
     
     in.read((char*)&baseDensity,sizeof(baseDensity));
     baseDensity = powf(1.1f,baseDensity - 100.f);
@@ -42,10 +46,14 @@ namespace hs {
     domain.lower = absDomain.lower + (relDomain.lower/100.f) * absDomainSize;
     domain.upper = absDomain.lower + (relDomain.upper/100.f) * absDomainSize;
     // ColorMap colorMap;
-    int numColorMapValues;
+    int numColorMapValues = 0;
     in.read((char*)&numColorMapValues,sizeof(numColorMapValues));
+    if (!in.good() || numColorMapValues <= 0)
+      throw std::runtime_error("incomplete transfer function '"+fileName+"'");
     colorMap.resize(numColorMapValues);
     in.read((char*)colorMap.data(),colorMap.size()*sizeof(colorMap[0]));
+    if (!in.good())
+      throw std::runtime_error("incomplete transfer function '"+fileName+"'");
     // alphaEditor->setColorMap(colorMap,AlphaEditor::OVERWRITE_ALPHA);
   }
     

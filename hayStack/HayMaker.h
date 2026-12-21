@@ -34,6 +34,11 @@ namespace hs {
   /*! base class for anything that can do (data-parallel) rendering of
       haystack data */
   struct HayMaker : public Renderer {
+    /*! a fatal error of the renderer (e.g. out of memory) ends the
+        program, or, with keepRunning, is only stored in fatalError */
+    static bool        keepRunning;
+    static std::string fatalError;
+
     BoundsData getWorldBounds() const;
     
     HayMaker(Comm &world,
@@ -46,6 +51,16 @@ namespace hs {
              bool verbose);
 
     virtual void buildSlots() = 0;
+
+    /*! Render this scene from now on. Scenes on the same devices share the
+        frame, and the last one that was created has it. */
+    virtual void makeCurrent() {}
+
+    /*! The volume data on the device(s) that the next scene uses, too:
+        while the caller keeps it, it is not uploaded again even if this
+        scene is deleted before the next one is made. */
+    virtual std::vector<std::shared_ptr<void>>
+    volumeDataFor(const LocalModel &next) const { return {}; }
 
     /*! creates a renderer that uses anari to render; will throw if
         anari support was not built in */
@@ -87,6 +102,7 @@ namespace hs {
     using TextureHandle = typename Backend::TextureHandle;
     
     TextureLibrary(typename Backend::Slot *backend);
+    ~TextureLibrary();
     TextureHandle getOrCreate(mini::Texture::SP miniTex);
     
   private:
@@ -133,12 +149,17 @@ namespace hs {
               LocalModel &localModel,
               const std::vector<int> &gpuIDs,
               bool verbose);
+    ~HayMakerT();
     
     //void init();
     void terminate() override { global.terminate(); }
     
 
     void buildSlots() override;
+    void makeCurrent() override { global.makeCurrent(); }
+    std::vector<std::shared_ptr<void>>
+    volumeDataFor(const LocalModel &next) const override
+    { return global.volumeDataFor(next); }
     
     void resize(const vec2i &fbSize, uint32_t *hostRGBA) override
     { global.resize(fbSize,hostRGBA); }
@@ -175,6 +196,8 @@ namespace hs {
           textureLibrary(this),
           materialLibrary(this)
       {}
+      /*! releases what the scene created on the backend */
+      ~Slot();
 
       struct {
         std::vector<affine3f>    xfms;

@@ -26,10 +26,18 @@ namespace hs {
 
   BoundsData LocalModel::getBounds() const
   {
+    if (boundsKnown) return this->bounds;
     BoundsData bounds;
     for (auto &dg : dataGroups)
       bounds.extend(dg.getBounds());
     return bounds;
+  }
+
+  void LocalModel::computeBounds()
+  {
+    boundsKnown = false;
+    bounds = getBounds();
+    boundsKnown = true;
   }
 
   /*! returns whether this rank does *not* have any data; in this

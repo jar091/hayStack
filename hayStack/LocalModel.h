@@ -29,6 +29,10 @@ namespace hs {
   struct LocalModel {
     BoundsData getBounds() const;
 
+    /*! compute the bounds now and use them from now on (the data must
+        not change after it): finding the range of large data is slow */
+    void computeBounds();
+
     /*! returns whether this rank does *not* have any data; in this
       case it's a passive (head?-)node */
     bool empty() const;
@@ -47,6 +51,10 @@ namespace hs {
 
     std::vector<DataRank> dataGroups;
     int colorMapIndex = 0;
+
+  private:
+    bool       boundsKnown = false;
+    BoundsData bounds;
   };
 
 } // ::hs

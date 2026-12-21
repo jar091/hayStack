@@ -69,6 +69,7 @@ namespace hs {
     DataLoader(hs::mpi::Comm &workers)
       : workers(workers)
     {}
+    virtual ~DataLoader() = default;
 
     /*! returns rank of process loading the data */
     int myRank() const { return workers.rank; }
@@ -117,6 +118,7 @@ namespace hs {
     loading only after different pieces of content have already been
     assinged to different ranks/data groups. */
   struct LoadableContent {
+    virtual ~LoadableContent() = default;
     
     virtual std::string toString() = 0;
     
@@ -143,6 +145,12 @@ namespace hs {
                       int rank,
                       int dataGroupID,
                       bool verbose) override;
+
+    /*! load one piece of content of a data group */
+    virtual void loadContent(LoadableContent *content,
+                             DataRank &dataGroup,
+                             bool verbose)
+    { content->executeLoad(dataGroup,verbose); }
   private:
     /*! loadable content per data group, after assigning it */
     std::vector<std::vector<LoadableContent *>> contentOfGroup;

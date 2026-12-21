@@ -1,19 +1,20 @@
-// ======================================================================== //
-// Copyright 2022-2022 Ingo Wald                                            //
-// Copyright 2022-2025 IT4Innovations, VSB - Technical University of Ostrava//
-//                                                                          //
-// Licensed under the Apache License, Version 2.0 (the "License");          //
-// you may not use this file except in compliance with the License.         //
-// You may obtain a copy of the License at                                  //
-//                                                                          //
-//     http://www.apache.org/licenses/LICENSE-2.0                           //
-//                                                                          //
-// Unless required by applicable law or agreed to in writing, software      //
-// distributed under the License is distributed on an "AS IS" BASIS,        //
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. //
-// See the License for the specific language governing permissions and      //
-// limitations under the License.                                           //
-// ======================================================================== //
+// #####################################################################################################################
+// # Copyright(C) 2011-2025 IT4Innovations National Supercomputing Center, VSB - Technical University of Ostrava
+// #
+// # This program is free software : you can redistribute it and/or modify
+// # it under the terms of the GNU General Public License as published by
+// # the Free Software Foundation, either version 3 of the License, or
+// # (at your option) any later version.
+// #
+// # This program is distributed in the hope that it will be useful,
+// # but WITHOUT ANY WARRANTY; without even the implied warranty of
+// # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+// # GNU General Public License for more details.
+// #
+// # You should have received a copy of the GNU General Public License
+// # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// #
+// #####################################################################################################################
 
 #include "renderengine_tcp.h"
 
@@ -24,7 +25,23 @@
 #include <sys/types.h>
 
 
-//#include <omp.h>
+// #include <omp.h>
+#define DEBUG_PRINT(size) //printf("%s: %lld\n", __FUNCTION__, size);
+
+#ifdef _WIN32
+#	define CHECK_CONN_ERROR { \
+	if(g_connection_error != 0) \
+		printf("ConnError(%s): %s:%d %d\n", __FUNCTION__, __FILE__, __LINE__, g_connection_error); \
+		int wsaError = WSAGetLastError(); \
+		printf("send() failed with error: %d (WSAECONNRESET=%d, WSAENOTCONN=%d, WSAECONNABORTED=%d)\n", \
+			wsaError, WSAECONNRESET, WSAENOTCONN, WSAECONNABORTED); \
+	}
+#else
+#	define CHECK_CONN_ERROR { \
+	if(g_connection_error != 0) \
+		printf("ConnError(%s): %s:%d %d\n", __FUNCTION__, __FILE__, __LINE__, g_connection_error); \
+	}
+#endif
 
 // RGB
 #  define TCP_WIN_SIZE_SEND (32L * 1024L * 1024L)
@@ -45,6 +62,22 @@
 #  define KERNEL_SOCKET_SEND_IGNORE_RC(s, buf, len) { auto rc = write(s, buf, len); assert(rc == len); }
 #  define KERNEL_SOCKET_RECV_IGNORE_RC(s, buf, len) { auto rc = read(s, buf, len); assert(rc == len); }
 #endif
+
+#ifdef _WIN32
+#define SHUT_RD_WR SD_BOTH
+#define SHUT_WR_ONLY SD_SEND
+#define SHUT_RD_ONLY SD_RECEIVE
+#else
+#define SHUT_RD_WR SHUT_RDWR
+#define SHUT_WR_ONLY SHUT_WR
+#define SHUT_RD_ONLY SHUT_RD
+#endif
+
+
+TcpConnection::TcpConnection()
+{
+	init_port();
+}
 
 int TcpConnection::setsock_tcp_windowsize(int inSock, int inTCPWin, int inSend)
 {
@@ -198,10 +231,13 @@ bool TcpConnection::server_create(int port,
 			return false;
 		}
 
-#  if !defined(__MIC__) && !defined(WIN32)
+#if defined(WIN32)
+		int reuse = 1;
+		setsockopt(server_id, SOL_SOCKET, SO_REUSEADDR,reinterpret_cast<const char*>(&reuse),sizeof(reuse));
+#else
 		int enable = 1;
 		setsockopt(server_id, SOL_SOCKET, SO_REUSEPORT, &enable, sizeof(int));
-#  endif
+#endif
 
 		// timeval tv;
 		// tv.tv_sec = g_timeval_sec;
@@ -325,6 +361,24 @@ bool TcpConnection::client_create(const char* server_name, int port, int& client
 	setsock_tcp_windowsize(client_id, TCP_WIN_SIZE_SEND, 1);
 	setsock_tcp_windowsize(client_id, TCP_WIN_SIZE_RECV, 0);
 #    endif
+
+//#ifdef _WIN32
+	// Enable TCP keep-alive
+	 int bOptVal = 1;
+	 int bOptLen = sizeof(bOptVal);
+	 setsockopt(client_id, SOL_SOCKET, SO_KEEPALIVE, (char*)&bOptVal, bOptLen);
+
+	// Configure keep-alive parameters (optional but recommended)
+//	tcp_keepalive keepalive_vals;
+//	keepalive_vals.onoff = 1;
+//	keepalive_vals.keepalivetime = 10000;  // 10 seconds
+//	keepalive_vals.keepaliveinterval = 1000;  // 1 second
+//	DWORD dwBytesRet;
+//	WSAIoctl(client_id, SIO_KEEPALIVE_VALS, &keepalive_vals, sizeof(keepalive_vals),
+//		NULL, 0, &dwBytesRet, NULL, NULL);
+//#endif
+
+
 #  endif
 
 	// sockaddr_in client_sock;
@@ -364,6 +418,7 @@ bool TcpConnection::client_create(const char* server_name, int port, int& client
 			continue;
 		}
 		g_connection_error = err_connect;
+		CHECK_CONN_ERROR;
 		break;
 	}
 	//#  endif
@@ -377,6 +432,8 @@ bool TcpConnection::client_create(const char* server_name, int port, int& client
 
 void TcpConnection::close_tcp(int id)
 {
+	shutdown(id, SHUT_RD_WR);
+
 #  ifdef WIN32
 	closesocket(id);
 #  else
@@ -436,8 +493,17 @@ void TcpConnection::init_sockets_cam(const char* server, int port_cam, int port_
 		if (g_is_server) {
 
 			const char* env_p_port_cam = std::getenv("SOCKET_SERVER_PORT_CAM");
-			if (port_cam == 0) {
-				port_cam = (env_p_port_cam) ? atoi(env_p_port_cam) : 7000;
+			if (port_cam == 0 && env_p_port_cam) {
+				port_cam = atoi(env_p_port_cam);
+			}
+
+			if (port_cam != 0) {
+				g_port_cam = port_cam;
+			} 
+			
+			if (g_port_cam == 0) {
+				printf("TcpConnection::init_sockets_cam: port_cam is not set!!!");
+				return;
 			}
 
 			//#    if 0  // ndef _WIN32
@@ -445,7 +511,7 @@ void TcpConnection::init_sockets_cam(const char* server, int port_cam, int port_
 			//#    endif
 					//for (int tid = 0; tid < SOCKET_CONNECTIONS; tid++) {
 						// int tid = omp_get_thread_num();
-			server_create(port_cam + g_port_offset,
+			server_create(g_port_cam + g_port_offset,
 				g_server_id_cam[g_port_offset],
 				g_client_id_cam[g_port_offset],
 				g_server_sockaddr_cam[g_port_offset],
@@ -464,21 +530,25 @@ void TcpConnection::init_sockets_cam(const char* server, int port_cam, int port_
 		else {
 
 			const char* env_p_port_cam = std::getenv("SOCKET_SERVER_PORT_CAM");
-			if (port_cam == 0) {
-				// port_cam = atoi(env_p_port_cam);
-				port_cam = (env_p_port_cam) ? atoi(env_p_port_cam) : 7000;
+			if (port_cam == 0 && env_p_port_cam) {
+				port_cam = atoi(env_p_port_cam);
+			}
+
+			if (port_cam != 0) {
+				g_port_cam = port_cam;
+			}
+
+			if (g_port_cam == 0) {
+				printf("TcpConnection::init_sockets_cam: port_cam is not set!!!");
+				return;
 			}
 
 			const char* env_p_name_cam = std::getenv("SOCKET_SERVER_NAME_CAM");
-			char server_temp[1024];
-			strcpy(server_temp, "localhost");
-
-			if (env_p_name_cam != NULL) {
-				strcpy(server_temp, env_p_name_cam);
-			}
-
 			if (server != NULL) {
-				strcpy(server_temp, server);
+				g_server_cam = std::string(server);
+			}
+			else if (env_p_name_cam != NULL) {
+				g_server_cam = std::string(env_p_name_cam);
 			}
 
 			//#    if 0  // ndef _WIN32
@@ -486,7 +556,7 @@ void TcpConnection::init_sockets_cam(const char* server, int port_cam, int port_
 			//#    endif
 					//for (int tid = 0; tid < SOCKET_CONNECTIONS; tid++) {
 						// int tid = omp_get_thread_num();
-			client_create(server_temp, port_cam + g_port_offset, g_client_id_cam[g_port_offset], g_client_sockaddr_cam[g_port_offset]);
+			client_create(g_server_cam.c_str(), g_port_cam + g_port_offset, g_client_id_cam[g_port_offset], g_client_sockaddr_cam[g_port_offset]);
 			//}
 
 #    ifndef WITH_CLIENT_RENDERENGINE_SENDER
@@ -517,21 +587,28 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 		if (!g_is_server) {
 
 			const char* env_p_port_data = std::getenv("SOCKET_SERVER_PORT_DATA");
-			if (port == 0) {
+			if (port == 0 && env_p_port_data) {
 				// port = atoi(env_p_port_data);
-				port = (env_p_port_data) ? atoi(env_p_port_data) : 7001;
+				port = atoi(env_p_port_data);
+			}
+
+			if (port != 0) {
+				g_port_data = port;
+			}
+
+			if (g_port_data == 0) {
+				printf("TcpConnection::init_sockets_data: port_data is not set!!!");
+				return;
 			}
 
 			const char* env_p_name_data = std::getenv("SOCKET_SERVER_NAME_DATA");
-			char server_temp[1024];
-			strcpy(server_temp, "localhost");
-
-			if (env_p_name_data != NULL) {
-				strcpy(server_temp, env_p_name_data);
-			}
+			//char server_temp[1024];
+			//strcpy(server_temp, "localhost");
 
 			if (server != NULL) {
-				strcpy(server_temp, server);
+				g_server_data = std::string(server);
+			} else if (env_p_name_data != NULL) {
+				g_server_data = std::string(env_p_name_data);
 			}
 
 			//#    ifdef WITH_SOCKET_ONLY_DATA
@@ -549,7 +626,7 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 			//#      endif
 					//for (int tid = 0; tid < SOCKET_CONNECTIONS; tid++) {
 						// int tid = omp_get_thread_num();
-			client_create(server_temp, port + g_port_offset, g_client_id_data[g_port_offset], g_client_sockaddr_data[g_port_offset]);
+			client_create(g_server_data.c_str(), g_port_data + g_port_offset, g_client_id_data[g_port_offset], g_client_sockaddr_data[g_port_offset]);
 			//}
 	//#    endif
 			// char ack = -1;
@@ -560,9 +637,18 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 		else {
 
 			const char* env_p_port_data = std::getenv("SOCKET_SERVER_PORT_DATA");
-			if (port == 0) {
+			if (port == 0 && env_p_port_data) {
 				// port = atoi(env_p_port_data);
-				port = (env_p_port_data) ? atoi(env_p_port_data) : 7001;
+				port = atoi(env_p_port_data);
+			}
+
+			if (port != 0) {
+				g_port_data = port;
+			}
+
+			if (g_port_data == 0) {
+				printf("TcpConnection::init_sockets_data: port_data is not set!!!");
+				return;
 			}
 
 			//#    if 0// defined(WITH_SOCKET_ONLY_DATA)
@@ -596,7 +682,7 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 			//#      endif
 					//for (int tid = 0; tid < SOCKET_CONNECTIONS; tid++) {
 						// int tid = omp_get_thread_num();
-			server_create(port + g_port_offset,
+			server_create(g_port_data + g_port_offset,
 				g_server_id_data[g_port_offset],
 				g_client_id_data[g_port_offset],
 				g_server_sockaddr_data[g_port_offset],
@@ -610,9 +696,7 @@ void TcpConnection::init_sockets_data(const char* server, int port, bool is_serv
 	}
 }
 
-#  define DEBUG_PRINT(size) //printf("%s: %lld\n", __FUNCTION__, size);
-
-void TcpConnection::send_data_cam(char* data, size_t size, bool ack_enabled)
+void TcpConnection::send_data_cam(char* data, size_t size, char ack_enabled)
 {
 	DEBUG_PRINT(size);
 
@@ -633,6 +717,7 @@ void TcpConnection::send_data_cam(char* data, size_t size, bool ack_enabled)
 
 		if (temp < 1) {
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 			break;
 		}
 
@@ -642,14 +727,15 @@ void TcpConnection::send_data_cam(char* data, size_t size, bool ack_enabled)
 	if (ack_enabled) {
 		char ack = 0;
 		KERNEL_SOCKET_RECV_IGNORE_RC(g_client_id_cam[g_port_offset], &ack, 1);
-		if (ack != 0) {
-			printf("error in send_data_cam\n");
+		if (ack != ack_enabled) {
+			printf("error in send_data_cam (ack != ack_enabled): %d != %d\n", (int)ack, (int)ack_enabled);
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 		}
 	}
 }
 
-void TcpConnection::send_data_data(char* data, size_t size, bool ack_enabled)
+void TcpConnection::send_data_data(char* data, size_t size, char ack_enabled)
 {
 	DEBUG_PRINT(size);
 
@@ -670,6 +756,7 @@ void TcpConnection::send_data_data(char* data, size_t size, bool ack_enabled)
 
 		if (temp < 1) {
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 			break;
 		}
 
@@ -679,14 +766,15 @@ void TcpConnection::send_data_data(char* data, size_t size, bool ack_enabled)
 	if (ack_enabled) {
 		char ack = 0;
 		KERNEL_SOCKET_RECV_IGNORE_RC(g_client_id_data[g_port_offset], &ack, 1);
-		if (ack != 0) {
-			printf("error in g_client_id_data\n");
+		if (ack != ack_enabled) {
+			printf("error in send_data_data (ack != ack_enabled): %d != %d\n", (int)ack, (int)ack_enabled);
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 		}
 	}
 }
 
-void TcpConnection::recv_data_cam(char* data, size_t size, bool ack_enabled)
+void TcpConnection::recv_data_cam(char* data, size_t size, char ack_enabled)
 {
 	DEBUG_PRINT(size);
 
@@ -707,6 +795,7 @@ void TcpConnection::recv_data_cam(char* data, size_t size, bool ack_enabled)
 
 		if (temp < 1) {
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 			break;
 		}
 
@@ -714,16 +803,11 @@ void TcpConnection::recv_data_cam(char* data, size_t size, bool ack_enabled)
 	}
 
 	if (ack_enabled) {
-		char ack = 0;
-		KERNEL_SOCKET_SEND_IGNORE_RC(g_client_id_cam[g_port_offset], &ack, 1);
-		if (ack != 0) {
-			printf("error in g_client_id_cam\n");
-			g_connection_error = 1;
-		}
+		KERNEL_SOCKET_SEND_IGNORE_RC(g_client_id_cam[g_port_offset], &ack_enabled, 1);
 	}
 }
 
-void TcpConnection::recv_data_data(char* data, size_t size, bool ack_enabled)
+void TcpConnection::recv_data_data(char* data, size_t size, char ack_enabled)
 {
 	DEBUG_PRINT(size);
 
@@ -744,6 +828,7 @@ void TcpConnection::recv_data_data(char* data, size_t size, bool ack_enabled)
 
 		if (temp < 1) {
 			g_connection_error = 1;
+			CHECK_CONN_ERROR;
 			break;
 		}
 
@@ -751,12 +836,7 @@ void TcpConnection::recv_data_data(char* data, size_t size, bool ack_enabled)
 	}
 
 	if (ack_enabled) {
-		char ack = 0;
-		KERNEL_SOCKET_SEND_IGNORE_RC(g_client_id_data[g_port_offset], &ack, 1);
-		if (ack != 0) {
-			printf("error in g_client_id_data\n");
-			g_connection_error = 1;
-		}
+		KERNEL_SOCKET_SEND_IGNORE_RC(g_client_id_data[g_port_offset], &ack_enabled, 1);
 	}
 }
 
@@ -1046,11 +1126,47 @@ void TcpConnection::yuv_i420_to_rgb_half(
 }
 
 #ifdef WITH_CLIENT_GPUJPEG
+
+//#define gpujpeg_decoder_output_set_custom_cuda
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#elif defined(GPUJPEG_USE_SYCL)
+// SYCL backend - no runtime header needed here
+#else
+#include <cuda_runtime.h>
+#endif
+
+bool is_device_ptr(const void* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+	hipPointerAttribute_t attr;
+	hipError_t err = hipPointerGetAttributes(&attr, ptr);
+
+	if (err != hipSuccess)
+		return false;  // Not a recognized HIP pointer
+
+	return attr.type == hipMemoryTypeDevice || attr.type == hipMemoryTypeUnified;
+#elif defined(GPUJPEG_USE_SYCL)
+	// For SYCL, we don't have a straightforward way to check if a pointer is device memory
+	// For now, assume all pointers could be device pointers
+	// TODO: Implement proper SYCL pointer attribute checking if needed
+	return false;
+#else
+	cudaPointerAttributes attr;
+	cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+
+	if (err != cudaSuccess)
+		return false;  // Not a recognized CUDA pointer
+
+	return attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+#endif
+}
+
 int TcpConnection::gpujpeg_encode(int width,
 	int height,
+	int format,
 	uint8_t* input_image,
 	uint8_t* image_compressed,
-	int& image_compressed_size)
+	size_t& image_compressed_size)
 {
 	// set default encode parametrs, after calling, parameters can be tuned (eg. quality)
 	struct gpujpeg_parameters param;
@@ -1065,14 +1181,33 @@ int TcpConnection::gpujpeg_encode(int width,
 		param.quality = g_compressed_quality;
 	}
 
+	const char* gpujpeg_verbose_env = getenv("GPUJPEG_VERBOSE");
+	if (gpujpeg_verbose_env != NULL) {
+		param.verbose = atoi(gpujpeg_verbose_env);
+	}
+
 	// here we set image parameters
 	struct gpujpeg_image_parameters param_image;
 	gpujpeg_image_set_default_parameters(&param_image);
 	param_image.width = width;
 	param_image.height = height;
-	param_image.comp_count = 4;
+	//param_image.comp_count = 4;
 	param_image.color_space = GPUJPEG_RGB; // GPUJPEG_YCBCR_BT709;     // GPUJPEG_RGB;
-	param_image.pixel_format = GPUJPEG_444_U8_P012A; // GPUJPEG_444_U8_P0P1P2;  // GPUJPEG_420_U8_P0P1P2; GPUJPEG_RGB, GPUJPEG_444_U8_P012A
+	//param_image.pixel_format = GPUJPEG_444_U8_P012A; // GPUJPEG_444_U8_P0P1P2;  // GPUJPEG_420_U8_P0P1P2; GPUJPEG_RGB, GPUJPEG_444_U8_P012A
+	if (format == 8) {
+		param_image.pixel_format = GPUJPEG_4444_U8_P0123;
+	}
+	else if (format == 16) {
+		param_image.pixel_format = GPUJPEG_4444_U16_P0123;
+	}
+	else if (format == 32) {
+		param_image.pixel_format = GPUJPEG_4444_F32_P0123;
+	}
+	else {
+		printf("gpujpeg_encode: unsupported format [8,16,32] %d\n", format);
+		return 1;
+	}
+	//param_image.pixel_format = GPUJPEG_444_F32_P012O;
 
 	// create encoder
 	if (g_encoder == NULL) {
@@ -1082,8 +1217,12 @@ int TcpConnection::gpujpeg_encode(int width,
 	}
 
 	struct gpujpeg_encoder_input encoder_input;
-	// gpujpeg_encoder_input_set_gpu_image(&encoder_input, input_image);
-	gpujpeg_encoder_input_set_image(&encoder_input, input_image);
+	if (is_device_ptr(input_image)) {
+		gpujpeg_encoder_input_set_gpu_image(&encoder_input, input_image);
+	}
+	else {
+		gpujpeg_encoder_input_set_image(&encoder_input, input_image);
+	}
 
 	// compress the image
 	if (gpujpeg_encoder_encode(g_encoder,
@@ -1100,9 +1239,10 @@ int TcpConnection::gpujpeg_encode(int width,
 
 int TcpConnection::gpujpeg_decode(int width,
 	int height,
+	int format,
 	uint8_t* input_image,
 	uint8_t* image_compressed,
-	int& image_compressed_size)
+	size_t image_compressed_size)
 {
 	// create decoder
 	if (g_decoder == NULL) {
@@ -1112,11 +1252,19 @@ int TcpConnection::gpujpeg_decode(int width,
 	}
 
 	//gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_444_U8_P012Z);
-#ifdef TCP_FLOAT
-	gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_444_F32_P012O); //GPUJPEG_444_U8_P012Z
-#else
-	gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_444_U8_P012A); //GPUJPEG_444_U8_P012Z
-#endif
+	if (format == 8) { //U8 - RGB
+		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U8_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
+	}
+	else if (format == 16) { //U16 - RGB
+		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_U16_P0123); //GPUJPEG_444_U8_P012A //GPUJPEG_444_U8_P012Z
+	}
+	else if (format == 32) { //FLOAT - RGB
+		gpujpeg_decoder_set_output_format(g_decoder, GPUJPEG_RGB, GPUJPEG_4444_F32_P0123); //GPUJPEG_444_U8_P012Z
+	}
+	else {
+		printf("gpujpeg_decode: unsupported format [8,16,32] %d\n", format);
+		return 1;
+	}
 	//gpujpeg_decoder_set_output_format(
 	//	g_decoder, GPUJPEG_RGB, GPUJPEG_444_U16_P012O /* GPUJPEG_444_U8_P012Z*/);
 
@@ -1124,9 +1272,22 @@ int TcpConnection::gpujpeg_decode(int width,
 	gpujpeg_decoder_output decoder_output;
 	// gpujpeg_decoder_output_set_default(&decoder_output);
 	// gpujpeg_decoder_output_set_custom(&decoder_output, input_image);
-	gpujpeg_decoder_output_set_custom_cuda(&decoder_output, input_image);
+//#ifdef gpujpeg_decoder_output_set_custom_cuda	
+//	gpujpeg_decoder_output_set_custom_cuda(&decoder_output, input_image);
+//#elif defined(gpujpeg_decoder_output_set_custom_hip)
+//	gpujpeg_decoder_output_set_custom_hip(&decoder_output, input_image);
+//#else
+	//gpujpeg_decoder_output_set_custom_cuda(&decoder_output, input_image);
+//#endif
 	// decoder_output.data = input_image;
 	// decoder_output.type = GPUJPEG_DECODER_OUTPUT_CUSTOM_BUFFER;
+
+	if (is_device_ptr(input_image)) {
+		gpujpeg_decoder_output_set_custom_cuda(&decoder_output, input_image);
+	}
+	else {
+		gpujpeg_decoder_output_set_custom(&decoder_output, input_image);
+	}
 
 	// decompress the image
 	uint8_t* image_decompressed = NULL;
@@ -1139,29 +1300,29 @@ int TcpConnection::gpujpeg_decode(int width,
 	return 0;
 }
 #endif
-void TcpConnection::send_gpujpeg(char* dmem, char* pixels, int width, int height)
+void TcpConnection::send_gpujpeg(char* dmem, char* pixels, int width, int height, int format)
 {
 #ifdef WITH_CLIENT_GPUJPEG
-	//double t0 = omp_get_wtime();
-	int frame_size = 0;
-	gpujpeg_encode(width, height, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
-	//double t1 = omp_get_wtime();
-	send_data_data((char*)&frame_size, sizeof(int));
+	// double t0 = omp_get_wtime();
+	size_t frame_size = 0;
+	gpujpeg_encode(width, height, format, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+	// double t1 = omp_get_wtime();
+	send_data_data((char*)&frame_size, sizeof(frame_size));
 	send_data_data((char*)g_image_compressed, frame_size);
-	//double t2 = omp_get_wtime();
-	// printf("send_gpujpeg: %f, %f\n", t1 - t0, t2 - t1);
+	// double t2 = omp_get_wtime();
+	//printf("send_gpujpeg: %f, %f, fps: %f, %f\n", t1 - t0, t2 - t1, 1.0/(t1 - t0), 1.0/(t2 - t1));
 #endif
 }
 
-void TcpConnection::recv_gpujpeg(char* dmem, char* pixels, int width, int height)
+void TcpConnection::recv_gpujpeg(char* dmem, char* pixels, int width, int height, int format)
 {
 #ifdef WITH_CLIENT_GPUJPEG
-	int frame_size = 0;
+	size_t frame_size = 0;
 	//double t0 = omp_get_wtime();
-	recv_data_data((char*)&frame_size, sizeof(int));
+	recv_data_data((char*)&frame_size, sizeof(frame_size));
 	recv_data_data((char*)pixels, frame_size);
 	//double t1 = omp_get_wtime();
-	gpujpeg_decode(width, height, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+	gpujpeg_decode(width, height, format, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
 	//double t2 = omp_get_wtime();
 	// printf("recv_gpujpeg: %f, %f\n", t1 - t0, t2 - t1);
 #endif
@@ -1170,7 +1331,7 @@ void TcpConnection::recv_gpujpeg(char* dmem, char* pixels, int width, int height
 void TcpConnection::recv_decode(char* dmem, char* pixels, int width, int height, int frame_size)
 {
 #ifdef WITH_CLIENT_GPUJPEG
-	gpujpeg_decode(width, height, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
+	gpujpeg_decode(width, height, 0, (uint8_t*)dmem, (uint8_t*)pixels, frame_size);
 #endif
 }
 
@@ -1178,5 +1339,91 @@ void TcpConnection::set_port_offset(int offset)
 {
 	init_port();
 	g_port_offset = offset;
+}
+
+void TcpConnection::save_bmp(
+	int width,
+	int height,	
+	char* pixels,
+	int step)
+{
+	const char* fn = std::getenv("BRAAS_HPC_BMP");
+	if (fn == NULL) {
+		printf("missing bmp file\n");
+		return;
+	}
+
+	if (pixels == NULL) {
+		printf("pixels is empty\n");
+		return;
+	}
+
+	char filename[1024];
+
+	sprintf(filename, "%s_%d_pixels.bmp", fn, step);
+
+	int extrabytes = 4 - ((width * 3) % 4);
+	if (extrabytes == 4)
+		extrabytes = 0;
+
+	int paddedsize = ((width * 3) + extrabytes) * height;
+
+	unsigned int headers[13];
+	headers[0] = paddedsize + 54;
+	headers[1] = 0;
+	headers[2] = 54;
+	headers[3] = 40;
+	headers[4] = width;
+	headers[5] = height;
+
+	headers[7] = 0;
+	headers[8] = paddedsize;
+	headers[9] = 0;
+	headers[10] = 0;
+	headers[11] = 0;
+	headers[12] = 0;
+
+	FILE* outfile = fopen(filename, "wb+");
+
+	fprintf(outfile, "BM");
+
+	for (int n = 0; n <= 5; n++) {
+		fprintf(outfile, "%c", headers[n] & 0x000000FF);
+		fprintf(outfile, "%c", (headers[n] & 0x0000FF00) >> 8);
+		fprintf(outfile, "%c", (headers[n] & 0x00FF0000) >> 16);
+		fprintf(outfile, "%c", (headers[n] & (unsigned int)0xFF000000) >> 24);
+	}
+
+	fprintf(outfile, "%c", 1);
+	fprintf(outfile, "%c", 0);
+	fprintf(outfile, "%c", 24);
+	fprintf(outfile, "%c", 0);
+
+	for (int n = 7; n <= 12; n++) {
+		fprintf(outfile, "%c", headers[n] & 0x000000FF);
+		fprintf(outfile, "%c", (headers[n] & 0x0000FF00) >> 8);
+		fprintf(outfile, "%c", (headers[n] & 0x00FF0000) >> 16);
+		fprintf(outfile, "%c", (headers[n] & (unsigned int)0xFF000000) >> 24);
+	}
+
+	for (int y = 0; y < height; y++) {
+		for (int x = 0; x < width; x++) {
+			size_t index = (0 + x + y * width) * 4;
+			unsigned char* byte_result = (unsigned char*)pixels + index;
+
+			fprintf(outfile, "%c", byte_result[2]);
+			fprintf(outfile, "%c", byte_result[1]);
+			fprintf(outfile, "%c", byte_result[0]);
+		}
+		if (extrabytes) {
+			for (int n = 1; n <= extrabytes; n++) {
+				fprintf(outfile, "%c", 0);
+			}
+		}
+	}
+
+	fclose(outfile);
+
+	printf("Saved: %s\n", filename);
 }
 

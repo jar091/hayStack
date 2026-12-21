@@ -38,6 +38,7 @@ namespace hs {
      TERMINATE,
      SET_XF,
      RESET_ACCUMULATION,
+     SET_SCENE,
      // SET_ISO,
      MAX_VALID_COMMANDS
     } CommandTag;
@@ -50,7 +51,8 @@ namespace hs {
      "SCREEN_SHOT",
      "TERMINATE",
      "SET_XF",
-     "RESET_ACCUMULATION"
+     "RESET_ACCUMULATION",
+     "SET_SCENE"
   };
 
   
@@ -63,6 +65,7 @@ namespace hs {
                            "terminate",
                            "set_xf",
                            "reset_accum",
+                           "set_scene",
                            "<EOL>" };
                            
   
@@ -104,6 +107,7 @@ namespace hs {
     void cmd_setNodeSelection();
     void cmd_screenShot();
     void cmd_setLights();
+    void cmd_setScene();
     /* @} */
 
     template<typename T>
@@ -499,6 +503,39 @@ namespace hs {
   }
 
   // ==================================================================
+
+  bool MPIRenderer::setScene(const std::string &text)
+  {
+    // ------------------------------------------------------------------
+    // send request....
+    // ------------------------------------------------------------------
+    int cmd = SET_SCENE;
+    sendToWorkers(cmd);
+    sendToWorkers(std::vector<char>(text.begin(),text.end()));
+    sendEndOfMessage();
+
+    // ------------------------------------------------------------------
+    // and do our own....
+    // ------------------------------------------------------------------
+    return passThrough ? passThrough->setScene(text) : false;
+  }
+
+  void WorkerLoop::cmd_setScene()
+  {
+    // ------------------------------------------------------------------
+    // get args....
+    // ------------------------------------------------------------------
+    std::vector<char> text;
+    fromMaster(text);
+    checkEndOfMessage();
+
+    // ------------------------------------------------------------------
+    // and execute
+    // ------------------------------------------------------------------
+    renderer->setScene(std::string(text.begin(),text.end()));
+  }
+
+  // ==================================================================
   void WorkerLoop::runWorker()
   {
     int handShake = -1;
@@ -544,6 +581,9 @@ namespace hs {
       //   break;
       case SET_LIGHTS:
         cmd_setLights();
+        break;
+      case SET_SCENE:
+        cmd_setScene();
         break;
       default:
         throw std::runtime_error("unknown command ...");
